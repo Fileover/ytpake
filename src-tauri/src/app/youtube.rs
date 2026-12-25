@@ -20,10 +20,37 @@ const NAVIGATION_DOMAINS: &[&str] = &[
     "youtube.com",
     "youtube-nocookie.com",
     "youtu.be",
-    // OAuth and the cookie-consent redirect used by signed-out sessions.
+    // OAuth, device-code login and cookie-consent endpoints used by sign-in.
     "accounts.google.com",
+    "accounts.google.com.br",
+    "gds.google.com",
     "consent.google.com",
 ];
+
+/// Domains allowed for top-level navigation, shared with injected scripts and UI.
+pub fn allowed_domains() -> &'static [&'static str] {
+    NAVIGATION_DOMAINS
+}
+
+/// Extract the destination of a `youtube.com/redirect?...` link.
+pub fn redirect_target(url: &Url) -> Option<Url> {
+    if !matches!(url.scheme(), "http" | "https") || !url.path().starts_with("/redirect") {
+        return None;
+    }
+    if !is_domain(url.host_str()?, "youtube.com") {
+        return None;
+    }
+    for (key, value) in url.query_pairs() {
+        if key == "q" || key == "url" {
+            if let Ok(dest) = Url::parse(&value) {
+                if matches!(dest.scheme(), "http" | "https") {
+                    return Some(dest);
+                }
+            }
+        }
+    }
+    None
+}
 
 /// True for `domain` itself or any of its subdomains.
 ///
@@ -110,6 +137,8 @@ mod tests {
     fn accepts_only_the_sign_in_hosts_outside_youtube() {
         for raw in [
             "https://accounts.google.com/o/oauth2/auth",
+            "https://accounts.google.com.br/signin",
+            "https://gds.google.com/web/homeaddress",
             "https://consent.google.com/",
         ] {
             assert!(allows_navigation(&url(raw)), "denied {raw}");
@@ -177,6 +206,25 @@ mod tests {
         assert_eq!(
             target("https://youtu.be/abc").as_str(),
             "https://youtu.be/abc"
+        );
+    }
+
+    #[test]
+    fn unwraps_youtube_redirect_destinations() {
+        let redirect_url = url("https://www.youtube.com/redirect?q=https%3A%2F%2Fexample.com%2Fdocs&next=https%3A%2F%2Fevil.example");
+        assert_eq!(
+            redirect_target(&redirect_url).map(|u| u.to_string()),
+            Some("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            redirect_target(&url("https://www.youtube.com/watch?v=abc")),
+            None
+        );
+        assert_eq!(
+            redirect_target(&url(
+                "https://evil.com/redirect?q=https%3A%2F%2Fexample.com"
+            )),
+            None
         );
     }
 }

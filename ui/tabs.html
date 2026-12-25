@@ -344,9 +344,12 @@
 
       function isYouTube(url) {
         try {
-          return /(^|\.)youtube\.com$|(^|\.)youtu\.be$|(^|\.)google\.com$/.test(
-            new URL(url).hostname,
-          );
+          const host = new URL(url).hostname.toLowerCase();
+          const domains = state.allowedDomains;
+          if (Array.isArray(domains) && domains.length) {
+            return domains.some((d) => host === d || host.endsWith("." + d));
+          }
+          return /(^|\.)youtube\.com$|(^|\.)youtu\.be$|(^|\.)youtube-nocookie\.com$/.test(host);
         } catch (error) {
           return false;
         }
@@ -513,6 +516,16 @@
       );
 
       document.addEventListener("keydown", (event) => {
+        if (event.key === "F11") {
+          event.preventDefault();
+          invoke("tabs_fullscreen", {}).catch(() => {});
+          return;
+        }
+        if (event.key === "F5" && !event.ctrlKey && !event.altKey) {
+          event.preventDefault();
+          invoke("tabs_reload", {}).catch(() => {});
+          return;
+        }
         if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
         const key = (event.key || "").toLowerCase();
         if (key === "e" && event.shiftKey) {
@@ -520,12 +533,30 @@
           invoke("tabs_extension_menu").catch(() => {});
           return;
         }
+        if (key === "t" && event.shiftKey) {
+          event.preventDefault();
+          invoke("tabs_shortcut", { action: "reopen-closed" }).catch(() => {});
+          return;
+        }
         const actions = {
           t: () => invoke("tabs_new", {}),
           w: () => invoke("tabs_close_active", {}),
+          f4: () => invoke("tabs_close_active", {}),
           r: () => invoke("tabs_reload", {}),
           tab: () => invoke("tabs_cycle", { delta: event.shiftKey ? -1 : 1 }),
+          pagedown: () => invoke("tabs_cycle", { delta: 1 }),
+          pageup: () => invoke("tabs_cycle", { delta: -1 }),
         };
+        if (key === "9") {
+          event.preventDefault();
+          invoke("tabs_select", { index: -1 });
+          return;
+        }
+        if (/^[1-8]$/.test(key)) {
+          event.preventDefault();
+          invoke("tabs_select", { index: parseInt(key, 10) - 1 });
+          return;
+        }
         const action = actions[key];
         if (!action) return;
         event.preventDefault();

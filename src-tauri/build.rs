@@ -15,6 +15,7 @@ fn main() {
             "tabs_fullscreen",
             "tabs_extension_menu",
             "tabs_open_external",
+            "tabs_shortcut",
         ]),
     ))
     .expect("Failed to build Tauri permissions")

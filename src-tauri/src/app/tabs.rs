@@ -1,9 +1,9 @@
 //! Tabbed browsing shell for YouTube Desktop.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,28 +18,30 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::app::extensions::{self, ExtensionInfo, ProfileExtensionPlan};
 use crate::app::profile::{
-    extensions_disabled, requested as requested_profile, resolve as resolve_profile,
-    DEFAULT_PROFILE,
+    extensions_disabled, initial_url_arg, requested as requested_profile,
+    resolve as resolve_profile, write_atomic, DEFAULT_PROFILE,
 };
 use crate::app::youtube;
 
 pub const WINDOW_LABEL: &str = "pake";
 pub const CHROME_LABEL: &str = "pake-chrome";
+const SYNC_WEBVIEW_LABEL: &str = "pake-ext-sync";
+const APP_IDENTIFIER: &str = "com.pake.youtube.tabs";
+const FALLBACK_CHROME_VERSION: &str = "142.0.0.0";
 const CHROME_HEIGHT: f64 = 40.0;
 const DEFAULT_WIDTH: f64 = 1440.0;
 const DEFAULT_HEIGHT: f64 = 900.0;
-const APP_IDENTIFIER: &str = "com.pake.youtube.tabs";
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
 
 const BRIDGE_JS: &str = include_str!("../inject/tab_bridge.js");
 const NEW_TAB_TITLE: &str = "New tab";
 const EXTENSION_MENU_PREFIX: &str = "pake-ext-";
 const STALL_RETRY: Duration = Duration::from_secs(4);
 const STALL_ATTEMPTS: u32 = 5;
+const MAX_TRACE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CLOSED_HISTORY: usize = 20;
 
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
-static EXTENSION_LOAD_FAILED: AtomicBool = AtomicBool::new(false);
-static PROFILE_SYNCED: AtomicBool = AtomicBool::new(false);
+static EXT_SYNC_DONE: AtomicBool = AtomicBool::new(false);
 static LAST_POPUP: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 const POPUP_REPEAT: Duration = Duration::from_millis(700);
 
@@ -58,6 +60,7 @@ pub struct TabsState {
     pub tabs: Vec<TabView>,
     pub active: Option<u32>,
     pub extensions: Vec<ExtensionInfo>,
+    pub allowed_domains: Vec<String>,
 }
 
 pub struct TabEntry {
@@ -68,23 +71,30 @@ pub struct TabEntry {
     started: bool,
 }
 
-struct Pending {
-    target: Url,
-    dispatched: bool,
-}
-
 #[derive(Default)]
 struct Tabs {
     items: Vec<TabEntry>,
     active: Option<u32>,
     next_id: u32,
-    pending: HashMap<u32, Pending>,
+    creating: HashSet<u32>,
+    closed_urls: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct WindowGeom {
+    width: f64,
+    height: f64,
+    x: i32,
+    y: i32,
+    maximized: bool,
 }
 
 pub struct TabManager {
     state: Mutex<Tabs>,
     pub data_dir: PathBuf,
+    pub chrome_data_dir: PathBuf,
     pub session_path: Option<PathBuf>,
+    pub window_state_path: PathBuf,
     pub extensions_dir: Option<PathBuf>,
     pub extension_plan: ProfileExtensionPlan,
     pub profile_id: u32,
@@ -92,9 +102,12 @@ pub struct TabManager {
 }
 
 impl TabManager {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_dir: PathBuf,
+        chrome_data_dir: PathBuf,
         session_path: Option<PathBuf>,
+        window_state_path: PathBuf,
         extensions_dir: Option<PathBuf>,
         extension_plan: ProfileExtensionPlan,
         profile_id: u32,
@@ -103,7 +116,9 @@ impl TabManager {
         Self {
             state: Mutex::new(Tabs::default()),
             data_dir,
+            chrome_data_dir,
             session_path,
+            window_state_path,
             extensions_dir,
             extension_plan,
             profile_id,
@@ -159,6 +174,10 @@ impl TabManager {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
+            allowed_domains: youtube::allowed_domains()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         }
     }
 
@@ -171,16 +190,28 @@ pub fn trace(message: &str) {
     use std::io::Write;
 
     static START: OnceLock<Instant> = OnceLock::new();
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
     let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
 
     let path = std::env::temp_dir().join("ytpake-trace.log");
+    let count = WRITES.fetch_add(1, Ordering::Relaxed);
+    if count % 32 == 0 && file_len(&path) > MAX_TRACE_BYTES {
+        let old = std::env::temp_dir().join("ytpake-trace.old.log");
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&path, &old);
+    }
+
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .open(&path)
     {
         let _ = writeln!(file, "[{elapsed:>6}ms] {message}");
     }
+}
+
+fn file_len(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 #[cfg(windows)]
@@ -188,6 +219,30 @@ fn set_app_user_model_id(id: &str) {
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(wide.as_ptr()) };
+}
+
+fn user_agent() -> &'static str {
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| {
+        let version = tauri::webview_version()
+            .ok()
+            .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            .unwrap_or_else(|| FALLBACK_CHROME_VERSION.to_string());
+        format!(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Safari/537.36"
+        )
+    })
+    .as_str()
+}
+
+fn bridge_script() -> &'static str {
+    static SCRIPT: OnceLock<String> = OnceLock::new();
+    SCRIPT
+        .get_or_init(|| {
+            let domains = serde_json::to_string(youtube::allowed_domains()).unwrap_or_default();
+            format!("window.__PAKE_ALLOWED_DOMAINS__ = {domains};\n{BRIDGE_JS}")
+        })
+        .as_str()
 }
 
 fn tab_label(id: u32) -> String {
@@ -202,16 +257,19 @@ fn open_external(app: &AppHandle, url: &Url) {
     if !matches!(url.scheme(), "http" | "https") {
         return;
     }
-    let handle = app.clone();
-    let href = url.to_string();
-    std::thread::spawn(move || {
-        trace(&format!(
-            "link: {href} is outside YouTube, opening externally"
-        ));
-        if let Err(error) = handle.opener().open_url(href.as_str(), None::<&str>) {
-            trace(&format!("link: could not open {href}: {error}"));
-        }
-    });
+    if !popup_is_duplicate(&format!("ext:{}", url.as_str())) {
+        let handle = app.clone();
+        let href = url.to_string();
+        let host = url.host_str().unwrap_or("").to_string();
+        std::thread::spawn(move || {
+            trace(&format!("link: opening external host {host}"));
+            if let Err(error) = handle.opener().open_url(href.as_str(), None::<&str>) {
+                trace(&format!(
+                    "link: could not open external host {host}: {error}"
+                ));
+            }
+        });
+    }
 }
 
 pub fn layout(app: &AppHandle) {
@@ -239,10 +297,10 @@ pub fn layout(app: &AppHandle) {
         }
     }
     for webview in app.webviews().values() {
-        if webview.label() == CHROME_LABEL {
+        if parse_tab_id(webview.label()).is_none() {
             continue;
         }
-        set_bounds(&webview, 0, strip as i32, size.width, content_height);
+        set_bounds(webview, 0, strip as i32, size.width, content_height);
     }
 }
 
@@ -264,19 +322,15 @@ fn emit_state(app: &AppHandle) {
 fn apply_active(app: &AppHandle) {
     let manager = app.state::<TabManager>();
     let active = manager.active_id();
-    let warming: Vec<u32> = manager.lock().pending.keys().copied().collect();
     layout(app);
     for webview in app.webviews().values() {
-        if webview.label() == CHROME_LABEL {
+        let Some(id) = parse_tab_id(webview.label()) else {
             continue;
-        }
-        let id = parse_tab_id(webview.label());
-        if id == active && !id.is_some_and(|id| warming.contains(&id)) {
+        };
+        if Some(id) == active {
             let _ = webview.show();
             let _ = webview.set_focus();
-            if let Some(id) = id {
-                resume_target(app, id, &webview);
-            }
+            resume_target(app, id, webview);
         } else {
             let _ = webview.hide();
         }
@@ -293,7 +347,7 @@ fn resume_target(app: &AppHandle, id: u32, webview: &Webview) {
         }
     };
     let current = webview.url().map(|url| url.to_string()).unwrap_or_default();
-    if current == target {
+    if current == target || current != "about:blank" {
         return;
     }
     let Ok(url) = Url::parse(&target) else {
@@ -312,45 +366,29 @@ fn build_webview(
     strip: u32,
     width: u32,
     height: u32,
-    allow_extensions: bool,
 ) -> tauri::Result<Webview> {
     let manager = app.state::<TabManager>();
     let label = tab_label(id);
     let data_dir = manager.data_dir.clone();
-    let use_extensions = allow_extensions
-        && !extensions_disabled()
-        && !EXTENSION_LOAD_FAILED.load(Ordering::Relaxed)
-        && manager.extension_plan.has_extensions();
-
-    let need_sync = use_extensions && !PROFILE_SYNCED.swap(true, Ordering::AcqRel);
-    let wait_for_initial_install =
-        need_sync && !manager.extension_plan.missing_folders.is_empty();
-
-    let start = if wait_for_initial_install {
-        manager.lock().pending.insert(
-            id,
-            Pending {
-                target: url.clone(),
-                dispatched: false,
-            },
-        );
-        Url::parse("about:blank").unwrap_or(url)
-    } else {
-        manager.lock().pending.remove(&id);
-        url
-    };
+    let use_extensions = !extensions_disabled() && manager.extension_plan.has_extensions();
 
     let title_app = app.clone();
     let load_app = app.clone();
     let popup_app = app.clone();
     let navigation_app = app.clone();
 
-    let mut builder = WebviewBuilder::new(label, WebviewUrl::External(start))
-        .user_agent(USER_AGENT)
+    let mut builder = WebviewBuilder::new(label, WebviewUrl::External(url))
+        .user_agent(user_agent())
         .data_directory(data_dir)
         .background_color(Color(15, 15, 15, 255))
-        .initialization_script(BRIDGE_JS)
+        .initialization_script(bridge_script())
         .on_navigation(move |url| {
+            if let Some(dest) = youtube::redirect_target(url) {
+                if !youtube::is_youtube_target(&dest) {
+                    open_external(&navigation_app, &dest);
+                    return false;
+                }
+            }
             if youtube::allows_navigation(url) || url.as_str() == "about:blank" {
                 return true;
             }
@@ -359,6 +397,20 @@ fn build_webview(
         })
         .on_new_window(move |url, _features| {
             if !matches!(url.scheme(), "http" | "https") {
+                return NewWindowResponse::Deny;
+            }
+            if let Some(dest) = youtube::redirect_target(&url) {
+                if !youtube::is_youtube_target(&dest) {
+                    open_external(&popup_app, &dest);
+                    return NewWindowResponse::Deny;
+                }
+                let target = dest.to_string();
+                if !popup_is_duplicate(&target) {
+                    let app = popup_app.clone();
+                    std::thread::spawn(move || {
+                        let _ = open_tab(&app, Some(target), false);
+                    });
+                }
                 return NewWindowResponse::Deny;
             }
             if !youtube::is_youtube_target(&url) {
@@ -420,30 +472,6 @@ fn build_webview(
         PhysicalSize::new(width, height),
     )?;
     trace(&format!("tab {id}: webview added"));
-
-    if wait_for_initial_install {
-        let _ = webview.hide();
-    }
-
-    #[cfg(windows)]
-    if need_sync {
-        let sync_app = app.clone();
-        let plan = manager.extension_plan.clone();
-        extensions::sync_webview_profile(&webview, plan, move |added_any| {
-            let manager = sync_app.state::<TabManager>();
-            if !manager.refresh_extensions().is_empty() {
-                emit_state(&sync_app);
-            }
-            if wait_for_initial_install {
-                send_to_target(&sync_app, id);
-            } else if added_any {
-                if let Some(wv) = sync_app.get_webview(&tab_label(id)) {
-                    let _ = wv.reload();
-                }
-            }
-        });
-    }
-
     Ok(webview)
 }
 
@@ -465,7 +493,7 @@ fn open_extension_settings(app: &AppHandle, url: &str) -> Result<(), String> {
     let webview = active_webview(app).ok_or_else(|| "no active tab".to_string())?;
     let payload = serde_json::to_string(url).map_err(|error| error.to_string())?;
     webview
-        .eval(&format!(
+        .eval(format!(
             "window.__pakeOpenSettings && window.__pakeOpenSettings({payload})"
         ))
         .map_err(|error| error.to_string())
@@ -528,22 +556,21 @@ fn reserve_tab(app: &AppHandle, url: Option<&str>, activate: bool) -> (u32, Url)
 
 fn create_webview(app: &AppHandle, id: u32, target: Url) -> Result<(), String> {
     let manager = app.state::<TabManager>();
-    let (width, height, strip) = window_metrics(app);
-
-    let mut built = build_webview(app, id, target.clone(), strip, width, height, true);
-    if built.is_err() && !extensions_disabled() {
-        trace("extension loading failed; opening tabs without extensions for this session");
-        EXTENSION_LOAD_FAILED.store(true, Ordering::Relaxed);
-        built = build_webview(app, id, target.clone(), strip, width, height, false);
+    {
+        let mut state = manager.lock();
+        if state.creating.contains(&id) || app.get_webview(&tab_label(id)).is_some() {
+            return Ok(());
+        }
+        state.creating.insert(id);
     }
+
+    let (width, height, strip) = window_metrics(app);
+    let built = build_webview(app, id, target.clone(), strip, width, height);
+    manager.lock().creating.remove(&id);
+
     if let Err(error) = built {
         trace(&format!("failed to open a tab at {target}: {error}"));
-        let mut state = manager.lock();
-        state.items.retain(|tab| tab.id != id);
-        state.pending.remove(&id);
-        if state.active == Some(id) {
-            state.active = state.items.first().map(|tab| tab.id);
-        }
+        apply_active(app);
         return Err(error.to_string());
     }
 
@@ -556,7 +583,17 @@ fn create_webview(app: &AppHandle, id: u32, target: Url) -> Result<(), String> {
 
 pub fn open_tab(app: &AppHandle, url: Option<String>, activate: bool) -> Result<u32, String> {
     let (id, target) = reserve_tab(app, url.as_deref(), activate);
-    create_webview(app, id, target)?;
+    if let Err(error) = create_webview(app, id, target) {
+        let manager = app.state::<TabManager>();
+        let mut state = manager.lock();
+        state.items.retain(|tab| tab.id != id);
+        if state.active == Some(id) {
+            state.active = state.items.last().map(|tab| tab.id);
+        }
+        drop(state);
+        emit_state(app);
+        return Err(error);
+    }
     Ok(id)
 }
 
@@ -658,12 +695,8 @@ fn update_title(app: &AppHandle, id: u32, title: &str) {
 
 fn update_loading(app: &AppHandle, id: u32, url: &Url, finished: bool) {
     let manager = app.state::<TabManager>();
-    let mut reveal = false;
     {
         let mut state = manager.lock();
-        if state.pending.remove(&id).is_some() {
-            reveal = true;
-        }
         if let Some(tab) = state.items.iter_mut().find(|tab| tab.id == id) {
             tab.loading = !finished;
             tab.started = true;
@@ -671,9 +704,6 @@ fn update_loading(app: &AppHandle, id: u32, url: &Url, finished: bool) {
         } else {
             return;
         }
-    }
-    if reveal {
-        apply_active(app);
     }
     emit_state(app);
     if finished {
@@ -684,28 +714,32 @@ fn update_loading(app: &AppHandle, id: u32, url: &Url, finished: bool) {
     }
 }
 
-fn send_to_target(app: &AppHandle, id: u32) {
-    let manager = app.state::<TabManager>();
-    let target = {
-        let mut state = manager.lock();
-        let Some(entry) = state.pending.get_mut(&id) else {
-            return;
-        };
-        if entry.dispatched {
-            return;
-        }
-        entry.dispatched = true;
-        entry.target.clone()
-    };
-
-    if let Some(webview) = app.get_webview(&tab_label(id)) {
-        trace(&format!("tab {id}: navigating to {target}"));
-        let _ = webview.navigate(target);
-    }
-}
-
 fn ensure_webview(app: &AppHandle, id: u32) -> bool {
     if app.get_webview(&tab_label(id)).is_some() {
+        return false;
+    }
+
+    // Tabs wait for initial profile extension sync so rulesets are active on load.
+    if !EXT_SYNC_DONE.load(Ordering::Acquire) {
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if EXT_SYNC_DONE.load(Ordering::Acquire) {
+                    ensure_webview(&app_handle, id);
+                    return;
+                }
+                let still_exists = app_handle
+                    .state::<TabManager>()
+                    .lock()
+                    .items
+                    .iter()
+                    .any(|tab| tab.id == id);
+                if !still_exists || app_handle.get_webview(&tab_label(id)).is_some() {
+                    return;
+                }
+            }
+        });
         return false;
     }
 
@@ -763,8 +797,14 @@ pub fn close_tab(app: &AppHandle, id: u32) -> Result<(), String> {
             .iter()
             .position(|tab| tab.id == id)
             .ok_or_else(|| "tab not found".to_string())?;
-        state.items.remove(index);
-        state.pending.remove(&id);
+        let removed = state.items.remove(index);
+        if removed.url.starts_with("http") {
+            state.closed_urls.push(removed.url);
+            if state.closed_urls.len() > MAX_CLOSED_HISTORY {
+                state.closed_urls.remove(0);
+            }
+        }
+        state.creating.remove(&id);
         let was_active = state.active == Some(id);
         if was_active {
             let next = index
@@ -837,6 +877,18 @@ pub fn select_index(app: &AppHandle, index: i32) -> Result<(), String> {
     activate_tab(app, target)
 }
 
+fn reopen_closed_tab(app: &AppHandle) -> Result<u32, String> {
+    let url = {
+        let manager = app.state::<TabManager>();
+        let popped = manager.lock().closed_urls.pop();
+        popped
+    };
+    match url {
+        Some(url) => open_tab(app, Some(url), true),
+        None => open_tab(app, None, true),
+    }
+}
+
 fn active_webview(app: &AppHandle) -> Option<Webview> {
     let id = app.state::<TabManager>().active_id()?;
     app.get_webview(&tab_label(id))
@@ -901,14 +953,61 @@ fn save_session(app: &AppHandle) {
         active,
     };
     if let Ok(raw) = serde_json::to_string_pretty(&session) {
-        let _ = fs::write(path, raw);
+        if let Err(error) = write_atomic(&path, raw.as_bytes()) {
+            trace(&format!("session: atomic save failed: {error}"));
+        }
     }
 }
 
+fn save_window_geom(app: &AppHandle, force: bool) {
+    static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
+    if !force {
+        let mut last = LAST_WRITE.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+
+    let manager = app.state::<TabManager>();
+    let Some(window) = app.get_window(WINDOW_LABEL) else {
+        return;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let (width, height) = window
+        .inner_size()
+        .map(|s| (s.width as f64, s.height as f64))
+        .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+    let (x, y) = window
+        .outer_position()
+        .map(|p| (p.x, p.y))
+        .unwrap_or((0, 0));
+    let geom = WindowGeom {
+        width,
+        height,
+        x,
+        y,
+        maximized,
+    };
+    if let Ok(raw) = serde_json::to_vec(&geom) {
+        let _ = write_atomic(&manager.window_state_path, &raw);
+    }
+}
+
+fn load_window_geom(path: &Path) -> Option<WindowGeom> {
+    let raw = fs::read_to_string(path).ok()?;
+    let geom: WindowGeom = serde_json::from_str(&raw).ok()?;
+    (geom.width >= 560.0 && geom.height >= 400.0).then_some(geom)
+}
+
 #[tauri::command]
-pub async fn tabs_new(app: AppHandle, url: Option<String>) -> Result<(), String> {
+pub async fn tabs_new(
+    app: AppHandle,
+    url: Option<String>,
+    activate: Option<bool>,
+) -> Result<(), String> {
     trace("tab: new requested");
-    open_tab(&app, url, true).map(|_| ())
+    open_tab(&app, url, activate.unwrap_or(true)).map(|_| ())
 }
 
 #[tauri::command]
@@ -950,8 +1049,14 @@ pub async fn tabs_navigate(app: AppHandle, url: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn tabs_open_external(app: AppHandle, url: String) -> Result<(), String> {
     let target = Url::parse(&url).map_err(|error| error.to_string())?;
-    if !matches!(target.scheme(), "http" | "https") || youtube::allows_navigation(&target) {
-        return Err("external link expected".into());
+    if !matches!(target.scheme(), "http" | "https")
+        || youtube::allows_navigation(&target)
+        || !target.username().is_empty()
+    {
+        return Err("external http(s) link expected".into());
+    }
+    if popup_is_duplicate(&format!("ext:{}", target.as_str())) {
+        return Ok(());
     }
     app.opener()
         .open_url(target.as_str(), None::<&str>)
@@ -981,10 +1086,36 @@ pub async fn tabs_forward(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn tabs_fullscreen(app: AppHandle, active: bool) -> Result<(), String> {
-    FULLSCREEN.store(active, Ordering::Relaxed);
+pub async fn tabs_fullscreen(app: AppHandle, active: Option<bool>) -> Result<(), String> {
+    let next = active.unwrap_or_else(|| !FULLSCREEN.load(Ordering::Relaxed));
+    FULLSCREEN.store(next, Ordering::Relaxed);
     apply_active(&app);
     Ok(())
+}
+
+/// Narrow command surface for remote pages: fixed actions, no tab metadata.
+#[tauri::command]
+pub async fn tabs_shortcut(app: AppHandle, action: String) -> Result<(), String> {
+    match action.as_str() {
+        "close-active" => tabs_close_active(app).await,
+        "reload" => tabs_reload(app).await,
+        "back" => tabs_back(app).await,
+        "forward" => tabs_forward(app).await,
+        "cycle-next" => cycle_tab(&app, 1),
+        "cycle-prev" => cycle_tab(&app, -1),
+        "tab-last" => select_index(&app, -1),
+        "reopen-closed" => reopen_closed_tab(&app).map(|_| ()),
+        "extensions" => tabs_extension_menu(app).await,
+        other if other.starts_with("tab-") => {
+            let n: i32 = other[4..].parse().map_err(|_| "invalid tab index")?;
+            if (1..=8).contains(&n) {
+                select_index(&app, n - 1)
+            } else {
+                Err("invalid tab index".into())
+            }
+        }
+        _ => Err("unsupported shortcut".into()),
+    }
 }
 
 #[tauri::command]
@@ -996,8 +1127,11 @@ fn prepare_session_tabs(app: &AppHandle) -> u32 {
     let manager = app.state::<TabManager>();
     let session_path = manager.session_path.clone();
 
-    let Some(session) = load_session(&session_path).filter(|s| !s.tabs.is_empty()) else {
-        let (id, _) = reserve_tab(app, None, true);
+    let cli_url = initial_url_arg();
+    let session = load_session(&session_path).filter(|s| !s.tabs.is_empty());
+
+    let Some(session) = session else {
+        let (id, _) = reserve_tab(app, cli_url.as_deref(), true);
         return id;
     };
 
@@ -1007,7 +1141,11 @@ fn prepare_session_tabs(app: &AppHandle) -> u32 {
         reserved.push(reserve_tab(app, Some(url), false).0);
     }
 
-    let active_id = reserved.get(active).copied().unwrap_or(0);
+    let mut active_id = reserved.get(active).copied().unwrap_or(0);
+    if let Some(url) = cli_url {
+        active_id = reserve_tab(app, Some(&url), false).0;
+    }
+
     {
         let mut state = manager.lock();
         state.active = Some(active_id);
@@ -1034,41 +1172,118 @@ fn create_shell(app: &AppHandle) -> tauri::Result<()> {
     };
 
     let active_tab_id = prepare_session_tabs(app);
+    let saved_geom = load_window_geom(&manager.window_state_path);
 
-    let window = tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
+    let mut window_builder = tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
         .title(title)
-        .inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        .inner_size(
+            saved_geom.map(|g| g.width).unwrap_or(DEFAULT_WIDTH),
+            saved_geom.map(|g| g.height).unwrap_or(DEFAULT_HEIGHT),
+        )
         .min_inner_size(560.0, 400.0)
         .resizable(true)
-        .center()
         .visible(false)
-        .background_color(tauri::window::Color(15, 15, 15, 255))
-        .build()?;
+        .background_color(tauri::window::Color(15, 15, 15, 255));
+
+    if let Some(geom) = saved_geom {
+        window_builder = window_builder.position(geom.x as f64, geom.y as f64);
+    } else {
+        window_builder = window_builder.center();
+    }
+
+    let window = window_builder.build()?;
+    if saved_geom.is_some_and(|g| g.maximized) {
+        let _ = window.maximize();
+    }
 
     if let Some(icon) = app.default_window_icon().cloned() {
         let _ = window.set_icon(icon);
     }
 
     let size = window.inner_size()?;
-
     let _ = window.show();
     let _ = window.set_focus();
     refresh_window_title(app);
     trace("shell: shown");
 
+    // Child webviews must be added after the event loop starts (never inside setup).
     let shell = app.clone();
     tauri::async_runtime::spawn(async move {
         create_strip(&shell, size);
-        let handle = shell.clone();
+        emit_state(&shell);
+        start_extensions_then_open(shell, active_tab_id);
+    });
+    Ok(())
+}
+
+fn start_extensions_then_open(app: AppHandle, active_tab_id: u32) {
+    let open_initial = move |app: AppHandle| {
+        EXT_SYNC_DONE.store(true, Ordering::Release);
+        app.state::<TabManager>().refresh_extensions();
+        layout(&app);
+        emit_state(&app);
+        let handle = app.clone();
         std::thread::spawn(move || {
             ensure_webview(&handle, active_tab_id);
             layout(&handle);
             emit_state(&handle);
             trace("tabs: restored");
         });
-    });
+    };
 
-    Ok(())
+    #[cfg(windows)]
+    {
+        let manager = app.state::<TabManager>();
+        let plan = manager.extension_plan.clone();
+        let webview_dir = manager.data_dir.clone();
+        if !extensions_disabled() && plan.has_extensions() {
+            let Some(window) = app.get_window(WINDOW_LABEL) else {
+                EXT_SYNC_DONE.store(true, Ordering::Release);
+                return;
+            };
+            let sync_builder = WebviewBuilder::new(
+                SYNC_WEBVIEW_LABEL,
+                WebviewUrl::External(Url::parse("about:blank").expect("about:blank")),
+            )
+            .data_directory(webview_dir.clone())
+            .browser_extensions_enabled(true)
+            .background_color(Color(15, 15, 15, 255));
+
+            match window.add_child(
+                sync_builder,
+                PhysicalPosition::new(0, 0),
+                PhysicalSize::new(1u32, 1u32),
+            ) {
+                Ok(sync_webview) => {
+                    let _ = sync_webview.hide();
+                    let cb_app = app.clone();
+                    extensions::sync_webview_profile(
+                        &sync_webview,
+                        &webview_dir,
+                        plan,
+                        move || {
+                            // Close off-thread after the COM callback has unwound.
+                            let closer_app = cb_app.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(500));
+                                if let Some(wv) = closer_app.get_webview(SYNC_WEBVIEW_LABEL) {
+                                    let _ = wv.close();
+                                }
+                            });
+                            trace("extensions: initial profile sync complete");
+                            open_initial(cb_app);
+                        },
+                    );
+                    return;
+                }
+                Err(error) => {
+                    trace(&format!("extensions: sync webview failed: {error}"));
+                }
+            }
+        }
+    }
+
+    open_initial(app);
 }
 
 fn create_strip(app: &AppHandle, size: PhysicalSize<u32>) {
@@ -1077,9 +1292,11 @@ fn create_strip(app: &AppHandle, size: PhysicalSize<u32>) {
     };
     let scale = window.scale_factor().unwrap_or(1.0);
     let strip = ((CHROME_HEIGHT * scale).round() as u32).min(size.height);
+    let chrome_data_dir = app.state::<TabManager>().chrome_data_dir.clone();
 
     match window.add_child(
         WebviewBuilder::new(CHROME_LABEL, WebviewUrl::App("tabs.html".into()))
+            .data_directory(chrome_data_dir)
             .initialization_script("window.__PAKE_TAB_SHELL__ = true;"),
         PhysicalPosition::new(0, 0),
         PhysicalSize::new(size.width, strip),
@@ -1092,42 +1309,52 @@ fn create_strip(app: &AppHandle, size: PhysicalSize<u32>) {
     }
 }
 
+fn app_root_data_dir(handle: &AppHandle) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return Some(PathBuf::from(appdata).join(APP_IDENTIFIER));
+        }
+    }
+    handle.path().app_data_dir().ok()
+}
+
+fn url_from_args(args: &[String]) -> Option<String> {
+    args.iter()
+        .skip(1)
+        .find(|arg| {
+            !arg.starts_with('-')
+                && (arg.starts_with("http://")
+                    || arg.starts_with("https://")
+                    || arg.contains("youtube.com/")
+                    || arg.contains("youtu.be/"))
+        })
+        .cloned()
+}
+
 pub fn run_tabbed() {
-    let profile_id = requested_profile();
-    let identifier = match profile_id {
-        Some(id) => format!("{APP_IDENTIFIER}.profile{id}"),
-        None => APP_IDENTIFIER.to_string(),
-    };
+    let profile_id = requested_profile().unwrap_or(DEFAULT_PROFILE);
+    let identifier = format!("{APP_IDENTIFIER}.profile{profile_id}");
 
     #[cfg(windows)]
     set_app_user_model_id(&identifier);
 
-    let context = tauri::generate_context!();
+    let mut context = tauri::generate_context!();
+    // Per-profile identifier gives every profile its own single-instance mutex.
+    context.config_mut().identifier = identifier.clone();
 
-    let mut builder = tauri::Builder::default();
-
-    if profile_id.is_none() {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             if let Some(window) = app.get_window(WINDOW_LABEL) {
                 let _ = window.unminimize();
                 let _ = window.show();
                 let _ = window.set_focus();
             }
-        }));
-    }
-
-    let active_profile = profile_id.unwrap_or(DEFAULT_PROFILE);
-    let window_state = tauri_plugin_window_state::Builder::default()
-        .with_state_flags(
-            tauri_plugin_window_state::StateFlags::SIZE
-                | tauri_plugin_window_state::StateFlags::POSITION
-                | tauri_plugin_window_state::StateFlags::MAXIMIZED,
-        )
-        .with_filename(format!(".window-state-profile{active_profile}.json"));
-
-    let builder = builder
+            if let Some(url) = url_from_args(&args) {
+                let _ = open_tab(app, Some(url), true);
+            }
+        }))
         .plugin(tauri_plugin_opener::init())
-        .plugin(window_state.build())
         .invoke_handler(tauri::generate_handler![
             tabs_new,
             tabs_close,
@@ -1143,6 +1370,7 @@ pub fn run_tabbed() {
             tabs_fullscreen,
             tabs_extension_menu,
             tabs_open_external,
+            tabs_shortcut,
         ])
         .on_menu_event(|app, event| {
             let id = event.id().0.clone();
@@ -1160,9 +1388,10 @@ pub fn run_tabbed() {
         .setup(move |app| {
             trace("setup: start");
             let handle = app.app_handle().clone();
-            let app_root = handle.path().app_data_dir().ok();
+            let app_root = app_root_data_dir(&handle);
             let profile = resolve_profile(app_root.as_deref());
             let data_dir = profile.webview_dir();
+            let chrome_data_dir = profile.chrome_webview_dir();
 
             let plan = if extensions_disabled() {
                 ProfileExtensionPlan::default()
@@ -1182,11 +1411,14 @@ pub fn run_tabbed() {
             };
 
             let session_path = Some(profile.session_path());
+            let window_state_path = profile.window_state_path();
             let extensions_dir = Some(profile.extensions);
 
             app.manage(TabManager::new(
                 data_dir,
+                chrome_data_dir,
                 session_path,
+                window_state_path,
                 extensions_dir,
                 plan,
                 profile.id,
@@ -1200,10 +1432,15 @@ pub fn run_tabbed() {
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let app = window.app_handle().clone();
                 layout(&app);
+                save_window_geom(&app, false);
+            }
+            WindowEvent::Moved(_) => {
+                save_window_geom(window.app_handle(), false);
             }
             WindowEvent::CloseRequested { .. } => {
                 let app = window.app_handle().clone();
                 save_session(&app);
+                save_window_geom(&app, true);
             }
             _ => {}
         });

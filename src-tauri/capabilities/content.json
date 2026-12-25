@@ -1,0 +1,24 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pake-content-capability",
+  "description": "Minimal IPC for remote YouTube tab webviews; no core:* or tab metadata access.",
+  "local": true,
+  "remote": {
+    "urls": [
+      "https://www.youtube.com/*",
+      "https://*.youtube.com/*",
+      "https://youtube-nocookie.com/*",
+      "https://*.youtube-nocookie.com/*",
+      "https://youtu.be/*",
+      "https://accounts.google.com/*",
+      "https://accounts.google.com.br/*"
+    ]
+  },
+  "webviews": ["pake-tab-*"],
+  "permissions": [
+    "allow-tabs-new",
+    "allow-tabs-open-external",
+    "allow-tabs-shortcut",
+    "allow-tabs-fullscreen"
+  ]
+}

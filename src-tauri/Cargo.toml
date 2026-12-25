@@ -2,7 +2,7 @@
 name = "pake"
 version = "1.0.0"
 description = "YouTube desktop application built on Tauri 2 and WebView2."
-authors = ["Tw93"]
+authors = ["Tw93", "Fileover contributors"]
 license = "GPL-3.0-or-later"
 edition = "2021"
 rust-version = "1.85.0"
@@ -26,7 +26,6 @@ tauri = { version = "2.10.2", features = [
   "image-png",
   "unstable",
 ] }
-tauri-plugin-window-state = "2.4.1"
 tauri-plugin-opener = "2.5.3"
 tauri-plugin-single-instance = "2.4.0"
 

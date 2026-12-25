@@ -12,14 +12,10 @@ pub const DEFAULT_PROFILE: u32 = 1;
 /// Presence of any of these next to the executable switches to portable mode.
 const PORTABLE_MARKERS: [&str; 2] = ["portable", "portable.txt"];
 
-/// Folders that used to live directly in `<base>` before profiles were mandatory.
-const LEGACY_ENTRIES: [&str; 2] = ["webview", "session.json"];
-
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub id: u32,
     pub dir: PathBuf,
-    pub base: PathBuf,
     pub extensions: PathBuf,
 }
 
@@ -28,30 +24,16 @@ impl Profile {
         self.dir.join("webview")
     }
 
+    pub fn chrome_webview_dir(&self) -> PathBuf {
+        self.dir.join("chrome-webview")
+    }
+
     pub fn session_path(&self) -> PathBuf {
         self.dir.join("session.json")
     }
 
-    fn adopt_legacy_extensions(&self) {
-        let legacy = self.dir.join("extensions");
-        if legacy == self.extensions || !legacy.is_dir() {
-            return;
-        }
-
-        if let Ok(entries) = fs::read_dir(&legacy) {
-            for entry in entries.flatten() {
-                let source = entry.path();
-                if !source.is_dir() || !source.join("manifest.json").is_file() {
-                    continue;
-                }
-                let destination = self.extensions.join(entry.file_name());
-                if !destination.exists() {
-                    let _ = copy_tree(&source, &destination);
-                }
-            }
-        }
-
-        let _ = fs::remove_dir_all(&legacy);
+    pub fn window_state_path(&self) -> PathBuf {
+        self.dir.join("window-state.json")
     }
 }
 
@@ -70,23 +52,17 @@ pub fn resolve(app_data: Option<&Path>) -> Profile {
     let id = requested().unwrap_or(DEFAULT_PROFILE);
     let dir = base.join(format!("profile{id}"));
 
-    let extensions =
-        requested_extensions_dir().unwrap_or_else(|| resolve_extensions_dir(exe_dir.as_deref(), &base));
+    let extensions = requested_extensions_dir()
+        .unwrap_or_else(|| resolve_extensions_dir(exe_dir.as_deref(), &base));
 
     let profile = Profile {
         id,
         dir,
-        base,
         extensions,
     };
 
-    if id == DEFAULT_PROFILE && !profile.webview_dir().exists() {
-        migrate_legacy(&profile.base, &profile.dir);
-    }
-
     let _ = fs::create_dir_all(&profile.dir);
     let _ = fs::create_dir_all(&profile.extensions);
-    profile.adopt_legacy_extensions();
     profile
 }
 
@@ -123,26 +99,22 @@ where
     None
 }
 
-/// Resolve `.\extensions` beside the executable first, falling back to working
-/// directory `.\extensions` (or `..\extensions` in workspace builds) when
-/// running from a build output folder, and finally `<base>\extensions`.
+/// Prefer `.\extensions` beside the executable; never search cwd/parent in release builds.
 fn resolve_extensions_dir(exe_dir: Option<&Path>, base: &Path) -> PathBuf {
     let beside_exe = exe_dir.map(|dir| dir.join("extensions"));
-    if let Some(ref candidate) = beside_exe {
-        if has_manifest_subdir(candidate) {
-            return candidate.clone();
-        }
-    }
 
-    if let Ok(cwd) = std::env::current_dir() {
-        let cwd_ext = cwd.join("extensions");
-        if has_manifest_subdir(&cwd_ext) {
-            return cwd_ext;
+    #[cfg(debug_assertions)]
+    {
+        if let Some(ref candidate) = beside_exe {
+            if has_manifest_subdir(candidate) {
+                return candidate.clone();
+            }
         }
-        if let Some(parent) = cwd.parent() {
-            let parent_ext = parent.join("extensions");
-            if has_manifest_subdir(&parent_ext) {
-                return parent_ext;
+        if let Ok(cwd) = std::env::current_dir() {
+            for dir in [cwd.join("extensions"), cwd.join("..").join("extensions")] {
+                if has_manifest_subdir(&dir) {
+                    return dir;
+                }
             }
         }
     }
@@ -155,6 +127,7 @@ fn resolve_extensions_dir(exe_dir: Option<&Path>, base: &Path) -> PathBuf {
     base.join("extensions")
 }
 
+#[cfg(debug_assertions)]
 fn has_manifest_subdir(folder: &Path) -> bool {
     fs::read_dir(folder)
         .map(|entries| {
@@ -166,46 +139,6 @@ fn has_manifest_subdir(folder: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn migrate_legacy(base: &Path, target: &Path) {
-    if !LEGACY_ENTRIES.iter().any(|name| base.join(name).exists()) {
-        return;
-    }
-    if fs::create_dir_all(target).is_err() {
-        return;
-    }
-
-    for name in LEGACY_ENTRIES {
-        let from = base.join(name);
-        if !from.exists() {
-            continue;
-        }
-        let to = target.join(name);
-        if to.exists() {
-            continue;
-        }
-        if fs::rename(&from, &to).is_err() {
-            let _ = copy_tree(&from, &to);
-            let _ = fs::remove_dir_all(&from);
-        }
-    }
-}
-
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_file() {
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(from, to)?;
-        return Ok(());
-    }
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        copy_tree(&entry.path(), &to.join(entry.file_name()))?;
-    }
-    Ok(())
-}
-
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
@@ -213,6 +146,9 @@ fn exe_dir() -> Option<PathBuf> {
 }
 
 fn is_portable_in(exe_dir: Option<&Path>) -> bool {
+    if std::env::var_os("PAKE_PORTABLE").is_some_and(|v| v == "1") {
+        return true;
+    }
     exe_dir
         .map(|dir| {
             PORTABLE_MARKERS
@@ -250,9 +186,28 @@ pub fn requested() -> Option<u32> {
     None
 }
 
+/// First non-flag CLI argument that looks like a URL or YouTube link.
+pub fn initial_url_arg() -> Option<String> {
+    std::env::args().skip(1).find(|arg| {
+        !arg.starts_with('-')
+            && (arg.contains("://") || arg.contains("youtube.com") || arg.contains("youtu.be"))
+    })
+}
+
 fn parse_id(raw: &str) -> Option<u32> {
     let id: u32 = raw.trim().parse().ok()?;
     (1..=MAX_PROFILE).contains(&id).then_some(id)
+}
+
+/// Write via a sibling `.tmp` file then rename so readers never see a partial file.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes)?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

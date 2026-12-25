@@ -3,11 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::app::profile::write_atomic;
 use crate::app::tabs::trace;
 
 /// One extension that can show a settings page in the tab strip menu.
@@ -27,6 +31,7 @@ pub struct DiscoveredExtension {
     pub folder: String,
     pub path: PathBuf,
     pub normalized_path: String,
+    pub fingerprint: String,
     pub settings_page: Option<String>,
 }
 
@@ -34,7 +39,6 @@ pub struct DiscoveredExtension {
 #[derive(Clone, Debug, Default)]
 pub struct ProfileExtensionPlan {
     pub discovered: Vec<DiscoveredExtension>,
-    pub missing_folders: Vec<PathBuf>,
     pub stale_ids: Vec<String>,
 }
 
@@ -60,9 +64,23 @@ fn registry() -> &'static Mutex<RuntimeRegistry> {
 /// Origins allowed to embed an extension settings page in an iframe.
 const SETTINGS_ORIGINS: [&str; 2] = ["https://www.youtube.com/*", "https://*.youtube.com/*"];
 
-/// Single-pass scan of `folder`: prepares settings page access in `manifest.json`
-/// (writing only when missing), logs discovered extensions, and inspects the
-/// WebView2 profile preferences to find existing extension IDs.
+/// Hard cap for profile sync so startup can never block on a missing callback.
+const SYNC_TIMEOUT: Duration = Duration::from_secs(25);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SyncRecord {
+    id: String,
+    fingerprint: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SyncStateFile {
+    #[serde(default)]
+    extensions: HashMap<String, SyncRecord>,
+}
+
+/// Scan `folder`: strip `update_url`, grant settings page access, log failures,
+/// and compute path-based sync deltas against the WebView2 profile.
 pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensionPlan {
     let mut discovered = Vec::new();
 
@@ -73,16 +91,53 @@ pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensio
             }
             let path = entry.path();
             let manifest_path = path.join("manifest.json");
-            let Ok(text) = fs::read_to_string(&manifest_path) else {
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(raw_text) = fs::read_to_string(&manifest_path) else {
+                trace(&format!(
+                    "extensions: could not read {} as UTF-8",
+                    manifest_path.display()
+                ));
                 continue;
             };
-            let Ok(manifest) = serde_json::from_str::<Value>(&text) else {
+            let text = strip_bom(&raw_text);
+            let Ok(mut manifest) = serde_json::from_str::<Value>(text) else {
+                trace(&format!(
+                    "extensions: invalid JSON in {} (comments are not allowed)",
+                    manifest_path.display()
+                ));
                 continue;
             };
 
             let mut page = settings_page(&manifest);
+            let original_page_ok = page
+                .as_deref()
+                .is_some_and(|rel| already_accessible(&manifest, rel));
+            let mut changed = false;
+
+            // Prevent WebView2 from fetching Store updates over local files.
+            if manifest
+                .as_object_mut()
+                .and_then(|object| object.remove("update_url"))
+                .is_some()
+            {
+                changed = true;
+            }
+
             if let Some(ref rel_page) = page {
-                if !grant_page_access(&path, &manifest, rel_page) {
+                if !original_page_ok {
+                    add_page_access(&mut manifest, rel_page);
+                    changed = true;
+                }
+            }
+
+            if changed && !write_manifest_atomic(&manifest_path, &manifest) {
+                trace(&format!(
+                    "extensions: failed to write manifest {}",
+                    manifest_path.display()
+                ));
+                if !original_page_ok {
                     page = None;
                 }
             }
@@ -101,6 +156,7 @@ pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensio
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let fingerprint = fingerprint(&path, text);
 
             discovered.push(DiscoveredExtension {
                 name,
@@ -109,12 +165,13 @@ pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensio
                 folder: folder_name,
                 normalized_path: normalize(&path),
                 path,
+                fingerprint,
                 settings_page: page,
             });
         }
     }
 
-    discovered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    discovered.sort_by_key(|item| item.name.to_lowercase());
 
     if discovered.is_empty() {
         trace(&format!("extensions: none in {}", folder.display()));
@@ -132,26 +189,35 @@ pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensio
     }
 
     let profile_entries = read_profile_extensions(webview_dir);
+    let sync_state = read_sync_state(webview_dir);
     let wanted_paths: HashSet<&str> = discovered
         .iter()
         .map(|ext| ext.normalized_path.as_str())
         .collect();
 
     let mut ids_by_path = HashMap::new();
-    let mut stale_ids = Vec::new();
-
     for (norm_path, entry) in &profile_entries {
         if wanted_paths.contains(norm_path.as_str()) {
             ids_by_path.insert(norm_path.clone(), entry.id.clone());
-        } else if entry.is_unpacked {
-            stale_ids.push(entry.id.clone());
+        }
+    }
+    for (norm_path, record) in &sync_state.extensions {
+        if wanted_paths.contains(norm_path.as_str()) {
+            ids_by_path
+                .entry(norm_path.clone())
+                .or_insert_with(|| record.id.clone());
         }
     }
 
-    let mut missing_folders = Vec::new();
-    for ext in &discovered {
-        if !ids_by_path.contains_key(&ext.normalized_path) {
-            missing_folders.push(ext.path.clone());
+    let mut stale_set = HashSet::new();
+    for (norm_path, entry) in &profile_entries {
+        if !wanted_paths.contains(norm_path.as_str()) && entry.is_unpacked {
+            stale_set.insert(entry.id.clone());
+        }
+    }
+    for (norm_path, record) in &sync_state.extensions {
+        if !wanted_paths.contains(norm_path.as_str()) {
+            stale_set.insert(record.id.clone());
         }
     }
 
@@ -162,13 +228,11 @@ pub fn prepare_and_inspect(folder: &Path, webview_dir: &Path) -> ProfileExtensio
 
     ProfileExtensionPlan {
         discovered,
-        missing_folders,
-        stale_ids,
+        stale_ids: stale_set.into_iter().collect(),
     }
 }
 
-/// Build the list of embeddable extension settings pages using the in-memory
-/// registry, falling back to reading profile preferences only if an ID is still unknown.
+/// Build the list of embeddable extension settings pages from the in-memory registry.
 pub fn settings_pages(webview_dir: &Path, folder: &Path) -> Vec<ExtensionInfo> {
     let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
 
@@ -178,10 +242,9 @@ pub fn settings_pages(webview_dir: &Path, folder: &Path) -> Vec<ExtensionInfo> {
         reg = registry().lock().unwrap_or_else(|e| e.into_inner());
     }
 
-    let needs_disk_lookup = reg
-        .discovered
-        .iter()
-        .any(|ext| ext.settings_page.is_some() && !reg.ids_by_path.contains_key(&ext.normalized_path));
+    let needs_disk_lookup = reg.discovered.iter().any(|ext| {
+        ext.settings_page.is_some() && !reg.ids_by_path.contains_key(&ext.normalized_path)
+    });
 
     if needs_disk_lookup {
         for (norm_path, entry) in read_profile_extensions(webview_dir) {
@@ -203,234 +266,473 @@ pub fn settings_pages(webview_dir: &Path, folder: &Path) -> Vec<ExtensionInfo> {
         });
     }
 
-    found.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    found.sort_by_key(|item| item.name.to_lowercase());
     found.dedup_by(|a, b| a.url == b.url);
     found
 }
 
-/// Synchronize unpacked extensions in the live WebView2 profile once per session.
+/// Synchronize unpacked extensions in the WebView2 profile before tabs load.
 ///
-/// Only installs extensions that are not yet present in the profile (preventing
-/// WebView2 from re-parsing and re-indexing large MV3 rulesets on every tab),
-/// removes stale unpacked extensions, and records assigned extension IDs in memory.
+/// Removes stale extensions, removes and re-adds extensions whose on-disk files
+/// changed (so WebView2 rebuilds MV3 DNR rulesets), and enables kept extensions.
 #[cfg(windows)]
 pub fn sync_webview_profile<F>(
     webview: &tauri::Webview,
+    webview_dir: &Path,
     plan: ProfileExtensionPlan,
     on_complete: F,
 ) where
-    F: FnOnce(bool) + Send + 'static,
+    F: FnOnce() + Send + 'static,
 {
-    use webview2_com::{
-        take_pwstr, BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
-        Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile7, ICoreWebView2_13},
-        ProfileAddBrowserExtensionCompletedHandler, ProfileGetBrowserExtensionsCompletedHandler,
-    };
-    use windows_core::{Interface, BOOL, HSTRING, PWSTR};
-
     let on_complete = Arc::new(Mutex::new(Some(on_complete)));
-    let finish = {
-        let on_complete = Arc::clone(&on_complete);
-        move |added: bool| {
-            if let Ok(mut guard) = on_complete.lock() {
+    let make_once_finish = |cb: Arc<Mutex<Option<F>>>| {
+        move || {
+            if let Ok(mut guard) = cb.lock() {
                 if let Some(callback) = guard.take() {
-                    callback(added);
+                    callback();
                 }
             }
         }
     };
 
-    let finish_outer = finish.clone();
+    // Watchdog on a background thread: never hang startup on a stuck COM callback.
+    let watchdog_finish = make_once_finish(Arc::clone(&on_complete));
+    std::thread::spawn(move || {
+        std::thread::sleep(SYNC_TIMEOUT);
+        trace("extensions: profile sync watchdog timeout");
+        watchdog_finish();
+    });
+
+    let fallback_finish = make_once_finish(Arc::clone(&on_complete));
+    let webview_dir = webview_dir.to_path_buf();
     if webview
         .with_webview(move |platform_webview| {
-            let finish_fallback = finish_outer.clone();
-            let result = (|| -> windows_core::Result<()> {
+            let result = (|| -> windows_core::Result<Rc<SyncShared>> {
+                use webview2_com::Microsoft::Web::WebView2::Win32::*;
+                use windows_core::Interface;
                 unsafe {
                     let core = platform_webview.controller().CoreWebView2()?;
                     let webview13: ICoreWebView2_13 = core.cast()?;
                     let profile = webview13.Profile()?;
                     let profile7: ICoreWebView2Profile7 = profile.cast()?;
-
-                    let profile_for_add = profile7.clone();
-                    let finish_inner = finish_outer.clone();
-
-                    let get_handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
-                        move |error_code, list_opt| {
-                            if error_code.is_err() {
-                                finish_inner(false);
-                                return Ok(());
-                            }
-
-                        let mut loaded_ids = HashSet::new();
-                        let stale_set: HashSet<&str> =
-                            plan.stale_ids.iter().map(String::as_str).collect();
-
-                        if let Some(list) = list_opt {
-                            let mut count = 0u32;
-                            let _ = list.Count(&mut count);
-                            for index in 0..count {
-                                let Ok(ext) = list.GetValueAtIndex(index) else {
-                                    continue;
-                                };
-                                let mut id_pwstr = PWSTR::null();
-                                let id = if ext.Id(&mut id_pwstr).is_ok() {
-                                    take_pwstr(id_pwstr)
-                                } else {
-                                    String::new()
-                                };
-                                let mut name_pwstr = PWSTR::null();
-                                let name = if ext.Name(&mut name_pwstr).is_ok() {
-                                    take_pwstr(name_pwstr)
-                                } else {
-                                    String::new()
-                                };
-
-                                if !id.is_empty() && stale_set.contains(id.as_str()) {
-                                    trace(&format!("extensions: removing stale extension {id}"));
-                                    let remove_handler =
-                                        BrowserExtensionRemoveCompletedHandler::create(Box::new(
-                                            |_| Ok(()),
-                                        ));
-                                    let _ = ext.Remove(&remove_handler);
-                                    continue;
-                                }
-
-                                if !id.is_empty() {
-                                    loaded_ids.insert(id.clone());
-                                    if let Ok(mut reg) = registry().lock() {
-                                        let matching_paths: Vec<String> = reg
-                                            .discovered
-                                            .iter()
-                                            .filter(|item| item.name.eq_ignore_ascii_case(&name))
-                                            .map(|item| item.normalized_path.clone())
-                                            .collect();
-                                        for path_key in matching_paths {
-                                            reg.ids_by_path
-                                                .entry(path_key)
-                                                .or_insert_with(|| id.clone());
-                                        }
-                                    }
-                                }
-
-                                let mut enabled = BOOL::default();
-                                if ext.IsEnabled(&mut enabled).is_ok() && !enabled.as_bool() {
-                                    let enable_handler =
-                                        BrowserExtensionEnableCompletedHandler::create(Box::new(
-                                            |_| Ok(()),
-                                        ));
-                                    let _ = ext.Enable(true, &enable_handler);
-                                }
-                            }
-                        }
-
-                        // Determine which extensions in `.\extensions` need to be added to the profile.
-                        let mut to_add: Vec<(PathBuf, String)> = Vec::new();
-                        if let Ok(reg) = registry().lock() {
-                            for item in &reg.discovered {
-                                let already_loaded = reg
-                                    .ids_by_path
-                                    .get(&item.normalized_path)
-                                    .is_some_and(|id| loaded_ids.contains(id));
-                                if !already_loaded {
-                                    to_add.push((item.path.clone(), item.normalized_path.clone()));
-                                }
-                            }
-                        }
-
-                        if to_add.is_empty() {
-                            trace("extensions: profile already in sync");
-                            finish_inner(false);
-                            return Ok(());
-                        }
-
-                        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(to_add.len()));
-                        let any_added = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-                        for (folder_path, norm_path) in to_add {
-                            let path_hs = HSTRING::from(folder_path.as_path());
-                            let folder_for_cb = folder_path.clone();
-                            let remaining_for_cb = Arc::clone(&remaining);
-                            let any_added_for_cb = Arc::clone(&any_added);
-                            let finish_add = finish_inner.clone();
-
-                            let add_handler =
-                                ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
-                                    move |add_res, ext_opt| {
-                                        if add_res.is_ok() {
-                                            if let Some(ext) = ext_opt {
-                                                let mut id_pwstr = PWSTR::null();
-                                                if ext.Id(&mut id_pwstr).is_ok() {
-                                                    let id = take_pwstr(id_pwstr);
-                                                    if !id.is_empty() {
-                                                        trace(&format!(
-                                                            "extensions: installed {} -> {id}",
-                                                            folder_for_cb.display()
-                                                        ));
-                                                        if let Ok(mut reg) = registry().lock() {
-                                                            reg.ids_by_path
-                                                                .insert(norm_path.clone(), id);
-                                                        }
-                                                        any_added_for_cb.store(
-                                                            true,
-                                                            std::sync::atomic::Ordering::Release,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            trace(&format!(
-                                                "extensions: failed to install {}: {:?}",
-                                                folder_for_cb.display(),
-                                                add_res
-                                            ));
-                                        }
-
-                                        if remaining_for_cb
-                                            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-                                            == 1
-                                        {
-                                            finish_add(
-                                                any_added_for_cb
-                                                    .load(std::sync::atomic::Ordering::Acquire),
-                                            );
-                                        }
-                                        Ok(())
-                                    },
-                                ));
-
-                            if let Err(err) =
-                                profile_for_add.AddBrowserExtension(&path_hs, &add_handler)
-                            {
-                                trace(&format!(
-                                    "extensions: AddBrowserExtension error for {}: {err}",
-                                    folder_path.display()
-                                ));
-                                if remaining.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1
-                                {
-                                    finish_inner(
-                                        any_added.load(std::sync::atomic::Ordering::Acquire),
-                                    );
-                                }
-                            }
-                        }
-
-                        Ok(())
-                    },
-                ));
-
-                profile7.GetBrowserExtensions(&get_handler)?;
-                Ok(())
+                    let previous = read_sync_state(&webview_dir)
+                        .extensions
+                        .into_iter()
+                        .map(|(k, v)| (k, v.fingerprint))
+                        .collect();
+                    Ok(Rc::new(SyncShared {
+                        profile: profile7,
+                        webview_dir,
+                        plan,
+                        previous,
+                        records: std::cell::RefCell::new(HashMap::new()),
+                        finish: {
+                            let on_complete = Arc::clone(&on_complete);
+                            Rc::new(make_once_finish(on_complete))
+                        },
+                    }))
                 }
             })();
 
-            if let Err(err) = result {
-                trace(&format!("extensions: profile sync error: {err}"));
-                finish_fallback(false);
+            match result {
+                Ok(ctx) => start_get_extensions(&ctx),
+                Err(err) => {
+                    trace(&format!("extensions: profile sync error: {err}"));
+                    // Inner callback shares `finish` via a fresh once-guard caller.
+                    if let Some(cb) = on_complete.lock().ok().and_then(|mut g| g.take()) {
+                        cb();
+                    }
+                }
             }
         })
         .is_err()
     {
-        finish(false);
+        fallback_finish();
+    }
+}
+
+#[cfg(windows)]
+type ExtHandle = webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2BrowserExtension;
+
+#[cfg(windows)]
+struct SyncShared {
+    profile: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Profile7,
+    webview_dir: PathBuf,
+    plan: ProfileExtensionPlan,
+    previous: HashMap<String, String>,
+    records: std::cell::RefCell<HashMap<String, SyncRecord>>,
+    finish: Rc<dyn Fn()>,
+}
+
+#[cfg(windows)]
+fn start_get_extensions(ctx: &Rc<SyncShared>) {
+    use webview2_com::{take_pwstr, ProfileGetBrowserExtensionsCompletedHandler};
+    use windows_core::PWSTR;
+
+    let ctx_for_cb = Rc::clone(ctx);
+    let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(
+        move |error_code, list_opt| {
+            let mut loaded = HashMap::new();
+            if error_code.is_ok() {
+                if let Some(list) = list_opt {
+                    unsafe {
+                        let mut count = 0u32;
+                        let _ = list.Count(&mut count);
+                        for index in 0..count {
+                            let Ok(ext) = list.GetValueAtIndex(index) else {
+                                continue;
+                            };
+                            let mut id_pwstr = PWSTR::null();
+                            let id = if ext.Id(&mut id_pwstr).is_ok() {
+                                take_pwstr(id_pwstr)
+                            } else {
+                                String::new()
+                            };
+                            if !id.is_empty() {
+                                loaded.insert(id, ext);
+                            }
+                        }
+                    }
+                }
+            } else {
+                trace("extensions: GetBrowserExtensions returned an error");
+            }
+            plan_from_loaded(&ctx_for_cb, loaded);
+            Ok(())
+        },
+    ));
+
+    let get_res = unsafe { ctx.profile.GetBrowserExtensions(&handler) };
+    if let Err(err) = get_res {
+        trace(&format!(
+            "extensions: GetBrowserExtensions call failed: {err}"
+        ));
+        (ctx.finish)();
+    }
+}
+
+#[cfg(windows)]
+fn plan_from_loaded(ctx: &Rc<SyncShared>, loaded: HashMap<String, ExtHandle>) {
+    use std::cell::Cell;
+    use webview2_com::{
+        BrowserExtensionEnableCompletedHandler, BrowserExtensionRemoveCompletedHandler,
+    };
+    use windows_core::BOOL;
+
+    let stale_set: HashSet<&str> = ctx.plan.stale_ids.iter().map(String::as_str).collect();
+    let mut remove_ids: HashSet<String> = loaded
+        .keys()
+        .filter(|id| stale_set.contains(id.as_str()))
+        .cloned()
+        .collect();
+
+    let mut to_add: Vec<DiscoveredExtension> = Vec::new();
+    let mut new_records: HashMap<String, SyncRecord> = HashMap::new();
+
+    for item in &ctx.plan.discovered {
+        let norm = &item.normalized_path;
+        let mapped_id = registry()
+            .lock()
+            .ok()
+            .and_then(|reg| reg.ids_by_path.get(norm).cloned());
+
+        let loaded_id = mapped_id.filter(|id| loaded.contains_key(id));
+        match loaded_id {
+            Some(id) => {
+                let fp_changed = ctx
+                    .previous
+                    .get(norm)
+                    .is_none_or(|previous_fp| previous_fp != &item.fingerprint);
+                if fp_changed {
+                    trace(&format!(
+                        "extensions: {} changed on disk; reloading",
+                        item.name
+                    ));
+                    remove_ids.insert(id);
+                    to_add.push(item.clone());
+                } else {
+                    new_records.insert(
+                        norm.clone(),
+                        SyncRecord {
+                            id,
+                            fingerprint: item.fingerprint.clone(),
+                        },
+                    );
+                }
+            }
+            None => to_add.push(item.clone()),
+        }
+    }
+
+    *ctx.records.borrow_mut() = new_records;
+
+    let removes: Vec<ExtHandle> = remove_ids
+        .iter()
+        .filter_map(|id| loaded.get(id).cloned())
+        .collect();
+    let mut enables: Vec<ExtHandle> = Vec::new();
+    for (id, ext) in &loaded {
+        if remove_ids.contains(id) {
+            continue;
+        }
+        let mut enabled = BOOL::default();
+        if unsafe { ext.IsEnabled(&mut enabled) }.is_ok() && !enabled.as_bool() {
+            enables.push(ext.clone());
+        }
+    }
+
+    let total = removes.len() + enables.len();
+    if total == 0 {
+        run_add_phase(ctx, to_add);
+        return;
+    }
+
+    let remaining = Rc::new(Cell::new(total));
+    let advance = {
+        let ctx = Rc::clone(ctx);
+        let remaining = Rc::clone(&remaining);
+        Rc::new(move || {
+            let left = remaining.get() - 1;
+            remaining.set(left);
+            if left == 0 {
+                run_add_phase(&ctx, to_add.clone());
+            }
+        })
+    };
+
+    for ext in removes {
+        let advance_cb = Rc::clone(&advance);
+        let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(move |res| {
+            if res.is_err() {
+                trace("extensions: RemoveBrowserExtension failed");
+            }
+            advance_cb();
+            Ok(())
+        }));
+        if unsafe { ext.Remove(&handler) }.is_err() {
+            advance();
+        }
+    }
+
+    for ext in enables {
+        let advance_cb = Rc::clone(&advance);
+        let handler = BrowserExtensionEnableCompletedHandler::create(Box::new(move |_| {
+            advance_cb();
+            Ok(())
+        }));
+        if unsafe { ext.Enable(true, &handler) }.is_err() {
+            advance();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_add_phase(ctx: &Rc<SyncShared>, to_add: Vec<DiscoveredExtension>) {
+    use std::cell::Cell;
+    use webview2_com::{take_pwstr, ProfileAddBrowserExtensionCompletedHandler};
+    use windows_core::{HSTRING, PWSTR};
+
+    if to_add.is_empty() {
+        finish_sync(ctx);
+        return;
+    }
+
+    let remaining = Rc::new(Cell::new(to_add.len()));
+    for item in to_add {
+        let path_hs = HSTRING::from(item.path.as_path());
+        let norm_path = item.normalized_path.clone();
+        let fingerprint = item.fingerprint.clone();
+        let display_folder = item.folder.clone();
+        let cb_folder = display_folder.clone();
+        let ctx_for_cb = Rc::clone(ctx);
+        let remaining_for_cb = Rc::clone(&remaining);
+
+        let handler = ProfileAddBrowserExtensionCompletedHandler::create(Box::new(
+            move |add_res, ext_opt| {
+                let mut installed = false;
+                if add_res.is_ok() {
+                    if let Some(ext) = ext_opt {
+                        let mut id_pwstr = PWSTR::null();
+                        if unsafe { ext.Id(&mut id_pwstr) }.is_ok() {
+                            let id = take_pwstr(id_pwstr);
+                            if !id.is_empty() {
+                                trace(&format!("extensions: installed {cb_folder} -> {id}"));
+                                ctx_for_cb.records.borrow_mut().insert(
+                                    norm_path.clone(),
+                                    SyncRecord {
+                                        id: id.clone(),
+                                        fingerprint: fingerprint.clone(),
+                                    },
+                                );
+                                if let Ok(mut reg) = registry().lock() {
+                                    reg.ids_by_path.insert(norm_path.clone(), id);
+                                }
+                                installed = true;
+                            }
+                        }
+                    }
+                }
+                if !installed {
+                    trace(&format!(
+                        "extensions: failed to install {cb_folder}: {add_res:?}"
+                    ));
+                }
+
+                let left = remaining_for_cb.get() - 1;
+                remaining_for_cb.set(left);
+                if left == 0 {
+                    finish_sync(&ctx_for_cb);
+                }
+                Ok(())
+            },
+        ));
+
+        if unsafe { ctx.profile.AddBrowserExtension(&path_hs, &handler) }.is_err() {
+            trace(&format!(
+                "extensions: AddBrowserExtension error for {display_folder}"
+            ));
+            let left = remaining.get() - 1;
+            remaining.set(left);
+            if left == 0 {
+                finish_sync(ctx);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn finish_sync(ctx: &Rc<SyncShared>) {
+    // Recover IDs from Preferences for any install that reported failure/already-present.
+    let mut disk_ids: HashMap<String, String> = HashMap::new();
+    for (norm_path, entry) in read_profile_extensions(&ctx.webview_dir) {
+        disk_ids.insert(norm_path, entry.id);
+    }
+
+    let mut final_map: HashMap<String, SyncRecord> = HashMap::new();
+    for (norm, rec) in ctx.records.borrow().iter() {
+        let id = disk_ids
+            .get(norm)
+            .cloned()
+            .unwrap_or_else(|| rec.id.clone());
+        final_map.insert(
+            norm.clone(),
+            SyncRecord {
+                id: id.clone(),
+                fingerprint: rec.fingerprint.clone(),
+            },
+        );
+        if let Ok(mut reg) = registry().lock() {
+            reg.ids_by_path.insert(norm.clone(), id);
+        }
+    }
+    for item in &ctx.plan.discovered {
+        final_map
+            .entry(item.normalized_path.clone())
+            .or_insert_with(|| {
+                let id = disk_ids
+                    .get(&item.normalized_path)
+                    .cloned()
+                    .unwrap_or_default();
+                if !id.is_empty() {
+                    if let Ok(mut reg) = registry().lock() {
+                        reg.ids_by_path
+                            .insert(item.normalized_path.clone(), id.clone());
+                    }
+                }
+                SyncRecord {
+                    id,
+                    fingerprint: item.fingerprint.clone(),
+                }
+            });
+    }
+    final_map.retain(|_, rec| !rec.id.is_empty());
+
+    let file = SyncStateFile {
+        extensions: final_map,
+    };
+    if let Ok(raw) = serde_json::to_vec_pretty(&file) {
+        if let Err(err) = write_atomic(&sync_state_path(&ctx.webview_dir), &raw) {
+            trace(&format!("extensions: could not save sync state: {err}"));
+        }
+    }
+
+    (ctx.finish)();
+}
+
+fn sync_state_path(webview_dir: &Path) -> PathBuf {
+    webview_dir.join("extension-sync.json")
+}
+
+fn read_sync_state(webview_dir: &Path) -> SyncStateFile {
+    fs::read_to_string(sync_state_path(webview_dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(strip_bom(&text)).ok())
+        .unwrap_or_default()
+}
+
+fn write_manifest_atomic(path: &Path, manifest: &Value) -> bool {
+    match serde_json::to_vec_pretty(manifest) {
+        Ok(bytes) => write_atomic(path, &bytes).is_ok(),
+        Err(_) => false,
+    }
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+}
+
+/// Hash manifest bytes plus relative paths, sizes and mtimes (detects launcher updates).
+fn fingerprint(folder: &Path, manifest_text: &str) -> String {
+    let mut files: Vec<(String, u64, u128)> = Vec::new();
+    collect_file_stamps(folder, folder, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(manifest_text.as_bytes());
+    for (rel, size, mtime) in &files {
+        feed(rel.as_bytes());
+        feed(&size.to_le_bytes());
+        feed(&mtime.to_le_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+fn collect_file_stamps(root: &Path, dir: &Path, out: &mut Vec<(String, u64, u128)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "tmp") {
+            continue;
+        }
+        if ft.is_dir() {
+            collect_file_stamps(root, &path, out);
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('/', "\\");
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                out.push((rel, meta.len(), mtime));
+            }
+        }
     }
 }
 
@@ -487,7 +789,7 @@ fn resolve_message(folder: &Path, manifest: &Value, raw: &str) -> Option<String>
         else {
             continue;
         };
-        let Ok(messages) = serde_json::from_str::<Value>(&text) else {
+        let Ok(messages) = serde_json::from_str::<Value>(strip_bom(&text)) else {
             continue;
         };
         if let Some(message) = messages
@@ -513,13 +815,8 @@ fn first_locale(folder: &Path) -> Option<String> {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
 }
 
-fn grant_page_access(folder: &Path, manifest: &Value, page: &str) -> bool {
-    if already_accessible(manifest, page) {
-        return true;
-    }
-
-    let mut updated = manifest.clone();
-    let manifest_version = updated
+fn add_page_access(manifest: &mut Value, page: &str) {
+    let manifest_version = manifest
         .get("manifest_version")
         .and_then(Value::as_u64)
         .unwrap_or(2);
@@ -533,23 +830,18 @@ fn grant_page_access(folder: &Path, manifest: &Value, page: &str) -> bool {
         Value::String(page.to_string())
     };
 
-    let slot = updated.as_object_mut().map(|object| {
+    let slot = manifest.as_object_mut().map(|object| {
         object
             .entry("web_accessible_resources")
             .or_insert_with(|| Value::Array(Vec::new()))
     });
     let Some(slot) = slot else {
-        return false;
+        return;
     };
     match slot {
         Value::Array(items) => items.push(entry),
         _ => *slot = Value::Array(vec![entry]),
     }
-
-    let Ok(text) = serde_json::to_string_pretty(&updated) else {
-        return false;
-    };
-    fs::write(folder.join("manifest.json"), text).is_ok()
 }
 
 fn already_accessible(manifest: &Value, page: &str) -> bool {
@@ -641,12 +933,12 @@ struct ProfileExtensionEntry {
 fn read_profile_extensions(webview_dir: &Path) -> HashMap<String, ProfileExtensionEntry> {
     let mut entries = HashMap::new();
 
-    for file in ["Secure Preferences", "Preferences"] {
+    for file in ["Preferences", "Secure Preferences"] {
         let path = webview_dir.join("EBWebView").join("Default").join(file);
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(json) = serde_json::from_str::<Value>(&text) else {
+        let Ok(json) = serde_json::from_str::<Value>(strip_bom(&text)) else {
             continue;
         };
         let Some(settings) = json
@@ -663,13 +955,15 @@ fn read_profile_extensions(webview_dir: &Path) -> HashMap<String, ProfileExtensi
             let location = value.get("location").and_then(Value::as_u64).unwrap_or(0);
             let is_component =
                 location == 5 || norm.contains("\\microsoft\\edgewebview\\application\\");
-            entries.insert(
-                norm,
-                ProfileExtensionEntry {
+            entries
+                .entry(norm)
+                .and_modify(|entry: &mut ProfileExtensionEntry| {
+                    entry.is_unpacked |= location == 4 && !is_component;
+                })
+                .or_insert_with(|| ProfileExtensionEntry {
                     id: id.clone(),
                     is_unpacked: location == 4 && !is_component,
-                },
-            );
+                });
         }
     }
 
@@ -783,37 +1077,53 @@ mod tests {
     }
 
     #[test]
-    fn an_mv3_settings_page_is_granted_youtube_only_access() {
+    fn bom_and_update_url_are_handled_and_fingerprint_tracks_changes() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "ytpake-extension-test-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("temp folder");
+        let base =
+            std::env::temp_dir().join(format!("ytpake-ext-prep-{}-{unique}", std::process::id()));
+        let ext_dir = base.join("ext");
+        let webview_dir = base.join("profile");
+        fs::create_dir_all(&ext_dir).expect("temp folder");
 
         let manifest = json!({
             "manifest_version": 3,
             "name": "Test extension",
             "version": "1.0",
+            "update_url": "https://clients2.google.com/service/update2/crx",
             "options_ui": { "page": "options.html" }
         });
-        assert!(grant_page_access(&dir, &manifest, "options.html"));
+        fs::write(
+            ext_dir.join("manifest.json"),
+            format!("\u{feff}{}", serde_json::to_string(&manifest).unwrap()),
+        )
+        .unwrap();
 
-        let updated: Value =
-            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).expect("manifest"))
-                .expect("valid JSON");
-        let entry = &updated["web_accessible_resources"][0];
-        assert_eq!(entry["resources"][0], json!("options.html"));
-        assert_eq!(
-            entry["matches"],
-            serde_json::to_value(SETTINGS_ORIGINS).expect("origins")
-        );
-        assert!(already_accessible(&updated, "options.html"));
+        let plan = prepare_and_inspect(&base, &webview_dir);
+        assert_eq!(plan.discovered.len(), 1);
+        let item = &plan.discovered[0];
+        assert!(item.settings_page.is_some());
+        assert_eq!(item.fingerprint.len(), 16);
 
-        let _ = fs::remove_dir_all(&dir);
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(ext_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert!(written.get("update_url").is_none());
+        assert!(already_accessible(&written, "options.html"));
+
+        // Invalid JSON with comments is skipped instead of crashing.
+        fs::create_dir_all(base.join("broken")).unwrap();
+        fs::write(
+            base.join("broken").join("manifest.json"),
+            "// comment\n{\"manifest_version\":3}",
+        )
+        .unwrap();
+        let plan2 = prepare_and_inspect(&base, &webview_dir);
+        assert_eq!(plan2.discovered.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

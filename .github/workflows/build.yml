@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: build-${{ github.ref }}
@@ -31,28 +31,59 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-msvc
+          components: clippy, rustfmt
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
 
+      - name: Check formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib --tests --locked -- -D warnings
+
       - name: Run unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
 
       - name: Build release binary
-        run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin YouTube
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin YouTube --locked
+
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Algorithm SHA256 src-tauri/target/release/YouTube.exe).Hash.ToLower()
+          "$hash  YouTube.exe" | Out-File -Encoding ascii src-tauri/target/release/YouTube.exe.sha256
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: YouTube-windows-x64
-          path: src-tauri/target/release/YouTube.exe
+          path: |
+            src-tauri/target/release/YouTube.exe
+            src-tauri/target/release/YouTube.exe.sha256
           if-no-files-found: error
 
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: YouTube-windows-x64
+          path: dist
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: src-tauri/target/release/YouTube.exe
+          files: |
+            dist/YouTube.exe
+            dist/YouTube.exe.sha256
+            launcher.ahk
           generate_release_notes: true

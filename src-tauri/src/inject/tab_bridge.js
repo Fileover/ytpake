@@ -24,10 +24,8 @@
     }
   }
 
-  // The application is YouTube-only. These are the same origins the Rust
-  // navigation policy accepts; everything else is handed to the system
-  // browser instead of becoming a tab. Keep both lists in sync.
-  var ALLOWED_DOMAINS = [
+  // Injected by Rust (app::youtube::allowed_domains) before this script runs.
+  var ALLOWED_DOMAINS = window.__PAKE_ALLOWED_DOMAINS__ || [
     "youtube.com",
     "youtube-nocookie.com",
     "youtu.be",
@@ -47,14 +45,23 @@
     });
   }
 
-  function openInTab(href) {
+  function hasUserGesture() {
+    return (
+      !navigator.userActivation ||
+      typeof navigator.userActivation.isActive !== "boolean" ||
+      navigator.userActivation.isActive
+    );
+  }
+
+  function openInTab(href, activate) {
     var url = absolute(href);
     if (!url || !/^https?:/i.test(url)) return false;
     if (!isYoutubeUrl(url)) {
+      if (!hasUserGesture()) return false;
       invoke("tabs_open_external", { url: url });
       return true;
     }
-    invoke("tabs_new", { url: url });
+    invoke("tabs_new", { url: url, activate: activate });
     return true;
   }
 
@@ -67,7 +74,7 @@
       url &&
       !/^(about|javascript|data):/i.test(url)
     ) {
-      if (openInTab(url)) return null;
+      if (openInTab(url, false)) return null;
     }
     return nativeOpen.call(window, url, target, features);
   };
@@ -107,7 +114,7 @@
       var wantsTab =
         event.ctrlKey || event.metaKey || anchor.target === "_blank";
       if (!wantsTab) return;
-      if (openInTab(anchor.href)) {
+      if (openInTab(anchor.href, false)) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -118,24 +125,39 @@
   document.addEventListener(
     "keydown",
     function (event) {
+      if (event.key === "F11") {
+        invoke("tabs_fullscreen", {});
+        event.preventDefault();
+        return;
+      }
+      if (event.key === "F5" && !event.ctrlKey && !event.altKey) {
+        invoke("tabs_shortcut", { action: "reload" });
+        event.preventDefault();
+        return;
+      }
       if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
       var key = (event.key || "").toLowerCase();
       var handled = true;
 
-      if (key === "t" && !event.shiftKey) {
+      if (key === "t" && event.shiftKey) {
+        invoke("tabs_shortcut", { action: "reopen-closed" });
+      } else if (key === "t") {
         invoke("tabs_new", {});
-      } else if (key === "w") {
-        invoke("tabs_close_active", {});
+      } else if (key === "w" || key === "f4") {
+        invoke("tabs_shortcut", { action: "close-active" });
       } else if (key === "r") {
-        invoke("tabs_reload", {});
+        invoke("tabs_shortcut", { action: "reload" });
       } else if (key === "e" && event.shiftKey) {
-        invoke("tabs_extension_menu", {});
-      } else if (key === "tab") {
-        invoke("tabs_cycle", { delta: event.shiftKey ? -1 : 1 });
+        invoke("tabs_shortcut", { action: "extensions" });
+      } else if (key === "tab" || key === "pagedown" || key === "pageup") {
+        var forward = key === "pagedown" || (key === "tab" && !event.shiftKey);
+        invoke("tabs_shortcut", {
+          action: forward ? "cycle-next" : "cycle-prev",
+        });
       } else if (key === "9") {
-        invoke("tabs_select", { index: -1 });
+        invoke("tabs_shortcut", { action: "tab-last" });
       } else if (/^[1-8]$/.test(key)) {
-        invoke("tabs_select", { index: parseInt(key, 10) - 1 });
+        invoke("tabs_shortcut", { action: "tab-" + key });
       } else {
         handled = false;
       }
@@ -154,10 +176,10 @@
     function (event) {
       if (!event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key === "ArrowLeft") {
-        invoke("tabs_back", {});
+        invoke("tabs_shortcut", { action: "back" });
         event.preventDefault();
       } else if (event.key === "ArrowRight") {
-        invoke("tabs_forward", {});
+        invoke("tabs_shortcut", { action: "forward" });
         event.preventDefault();
       }
     },

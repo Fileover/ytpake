@@ -1,18 +1,9 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "pake-capability",
-  "description": "Capability for the tabbed YouTube shell: the local tab strip and every content webview.",
+  "identifier": "pake-chrome-capability",
+  "description": "Full tab manager IPC for the local tab strip webview only.",
   "local": true,
-  "remote": {
-    "urls": [
-      "https://www.youtube.com/*",
-      "https://*.youtube.com/*",
-      "https://youtube-nocookie.com/*",
-      "https://*.youtube-nocookie.com/*",
-      "https://youtu.be/*"
-    ]
-  },
-  "webviews": ["pake", "pake-*"],
+  "webviews": ["pake-chrome"],
   "permissions": [
     "allow-tabs-new",
     "allow-tabs-close",
@@ -28,18 +19,7 @@
     "allow-tabs-fullscreen",
     "allow-tabs-extension-menu",
     "allow-tabs-open-external",
-    "core:event:default",
-    "core:window:allow-theme",
-    "core:window:allow-start-dragging",
-    "core:window:allow-toggle-maximize",
-    "core:window:allow-is-fullscreen",
-    "core:window:allow-set-fullscreen",
-    "core:window:allow-set-resizable",
-    "core:window:allow-maximize",
-    "core:window:allow-minimize",
-    "core:window:allow-close",
-    "core:webview:allow-internal-toggle-devtools",
-    "core:webview:allow-print",
-    "core:path:default"
+    "allow-tabs-shortcut",
+    "core:event:default"
   ]
 }
