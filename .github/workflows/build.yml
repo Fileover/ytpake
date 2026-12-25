@@ -73,6 +73,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
@@ -86,4 +89,6 @@ jobs:
             dist/YouTube.exe
             dist/YouTube.exe.sha256
             launcher.ahk
+          fail_on_unmatched_files: true
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
