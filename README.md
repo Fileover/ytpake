@@ -1,5 +1,7 @@
 # ytpake
 
+Current release: **v1.1.0** · [Download `YouTube.exe` and `launcher.ahk`](https://github.com/Fileover/ytpake/releases/latest)
+
 [![Build](https://github.com/Fileover/ytpake/actions/workflows/build.yml/badge.svg)](https://github.com/Fileover/ytpake/actions/workflows/build.yml)
 
 **ytpake** is a lightweight, YouTube-only desktop application for Windows built on **Rust**, **Tauri 2**, and **Microsoft Edge WebView2** (originally based on [Pake](https://github.com/tw93/Pake)). It provides a multi-tab interface with isolated profiles and native unpacked browser extension support loaded from `.\extensions` beside `YouTube.exe`.
@@ -39,14 +41,14 @@
 
 Requires **AutoHotkey v2.0+** (tested on v2.0.34) and places `launcher.ahk` next to `YouTube.exe`. It downloads via Windows' bundled `curl.exe`, and unpacks with `7z.exe` when installed, falling back to Windows PowerShell `Expand-Archive`.
 
+**No extensions come pre-installed or pre-selected.** On a fresh install the launcher creates `launcher-config.ini` with only `[settings]` (`profile=1`) and opens with an empty list — you choose exactly which extensions to add via `Add...` (or by editing `launcher-config.ini`). Existing configs with entries are preserved.
+
 ```text
 YouTube/
 ├── YouTube.exe
 ├── launcher.ahk
-├── launcher-config.ini      # Created on first run; edit via GUI or by hand
-└── extensions/
-    ├── ddkjiahejlhfcafbddmgiahcphecmpfh/   # uBlock Origin Lite (default)
-    └── mnjggcdmjocbbbhaepdhchncahnbgone/   # SponsorBlock (default)
+├── launcher-config.ini      # Created on first run with no default extensions
+└── extensions/              # Only extensions you add (or place here manually)
 ```
 
 ### Usage
@@ -94,9 +96,7 @@ YouTube/
 ├── YouTube.exe
 ├── portable                  # Optional marker file enabling portable mode
 ├── launcher.ahk              # Optional AHK v2 extension updater launcher
-├── extensions/               # Unpacked Chromium extensions (each with a manifest.json)
-│   ├── adguard/
-│   └── enhancer-for-youtube/
+├── extensions/               # Unpacked Chromium extensions (each with a manifest.json; none bundled)
 └── profile1/                 # In .\ next to exe (portable) or %APPDATA%\com.pake.youtube.tabs\
     ├── webview/              # Content WebView2 user data (EBWebView, extension-sync.json)
     ├── chrome-webview/       # Tab strip WebView2 user data (isolated from extensions)

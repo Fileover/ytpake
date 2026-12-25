@@ -23,7 +23,6 @@ class LauncherApp {
             return
         }
         EnsureDefaultConfig()
-        MigrateLegacyDefaultIds()
         for arg in args {
             switch arg {
                 case "/auto", "--update-and-launch":
@@ -76,7 +75,7 @@ class LauncherApp {
         this.ProfEdit := g.AddEdit("x+8 w60 Number", IniRead(INI_PATH, "settings", "profile", "1"))
         this.AutoLaunchCb := g.AddCheckBox("x+14 Checked", "Launch YouTube after update")
 
-        this.StatusCtrl := g.AddText("x12 y+12 w640 h34", "Ready. Checked extensions are updated together.")
+        this.StatusCtrl := g.AddText("x12 y+12 w640 h34", "Ready. Use Add... to choose extensions, or Launch YouTube to start without any.")
         g.OnEvent("Close", (*) => ExitApp(0))
         g.Show()
     }
@@ -526,33 +525,11 @@ ReadEntry(iniPath, section) {
 }
 
 EnsureDefaultConfig() {
-    if FileExist(INI_PATH)
+    if !FileExist(INI_PATH) {
+        IniWrite("1", INI_PATH, "settings", "profile")
         return
-    IniWrite("1", INI_PATH, "settings", "profile")
-    AddDefaultSection("ddkjiahejlhfcafbddmgiahcphecmpfh", "uBlock Origin Lite", 1)
-    AddDefaultSection("mnjggcdmjocbbbhaepdhchncahnbgone", "SponsorBlock", 1)
-    AddDefaultSection("gebbhagfogifgggkldgodflihgfeippi", "Return YouTube Dislike", 0)
-    AddDefaultSection("ponfpcnoihfmfllpaingbgckeeldkhle", "Enhancer for YouTube", 0)
-}
-
-AddDefaultSection(id, name, enabled) {
-    IniWrite(name, INI_PATH, id, "name")
-    IniWrite(enabled ? "1" : "0", INI_PATH, id, "enabled")
-}
-
-MigrateLegacyDefaultIds() {
-    oldId := "geabhigceadfljbdbedfnpmhpgcihpnh"
-    newId := "gebbhagfogifgggkldgodflihgfeippi"
-    if IniRead(INI_PATH, oldId, "name", "") = ""
-        return
-    enabled := IniRead(INI_PATH, oldId, "enabled", "0")
-    customUrl := IniRead(INI_PATH, oldId, "url", "")
-    IniDelete(INI_PATH, oldId)
-    if IniRead(INI_PATH, newId, "name", "") = "" {
-        IniWrite("Return YouTube Dislike", INI_PATH, newId, "name")
-        IniWrite(enabled, INI_PATH, newId, "enabled")
-        IniWrite(customUrl, INI_PATH, newId, "url")
     }
+    IniWrite(IniRead(INI_PATH, "settings", "profile", "1"), INI_PATH, "settings", "profile")
 }
 
 ExtractStoreId(raw) {
@@ -812,7 +789,6 @@ OpenExtensionsFolder() {
 
 RunCliUpdate(alsoLaunch) {
     EnsureDefaultConfig()
-    MigrateLegacyDefaultIds()
     ini := INI_PATH
     entries := []
     for section in ReadSections(ini) {

@@ -1,6 +1,6 @@
 [package]
 name = "pake"
-version = "1.0.0"
+version = "1.1.0"
 description = "YouTube desktop application built on Tauri 2 and WebView2."
 authors = ["Tw93", "Fileover contributors"]
 license = "GPL-3.0-or-later"
