@@ -23,6 +23,7 @@ class LauncherApp {
             return
         }
         EnsureDefaultConfig()
+        MigrateLegacyDefaultIds()
         for arg in args {
             switch arg {
                 case "/auto", "--update-and-launch":
@@ -64,8 +65,8 @@ class LauncherApp {
 
         b4 := g.AddButton("x12 y+10 w100 h30", "Add...")
         b4.OnEvent("Click", (*) => this.AddDialog())
-        b5 := g.AddButton("x+8 w130 h30", "Remove from List")
-        b5.OnEvent("Click", (*) => this.RemoveSelected())
+        b5 := g.AddButton("x+8 w130 h30", "Uninstall")
+        b5.OnEvent("Click", (*) => this.UninstallSelected())
         b6 := g.AddButton("x+8 w150 h30", "Open extensions folder")
         b6.OnEvent("Click", (*) => OpenExtensionsFolder())
         b7 := g.AddButton("x+8 w120 h30", "Launch YouTube")
@@ -90,7 +91,16 @@ class LauncherApp {
             name := IniRead(INI_PATH, section, "name", section)
             enabled := IniRead(INI_PATH, section, "enabled", "1") = "1"
             folder := EntryFolder(section, INI_PATH)
-            ver := ReadManifestVersion(EXT_DIR "\" folder "\manifest.json")
+            manifestPath := EXT_DIR "\" folder "\manifest.json"
+            ver := ReadManifestVersion(manifestPath)
+            ; Upgrade generic placeholder names from the installed manifest.
+            if IsGenericExtName(name, section) {
+                manifestName := ReadManifestName(manifestPath)
+                if manifestName != "" {
+                    name := manifestName
+                    IniWrite(name, INI_PATH, section, "name")
+                }
+            }
             url := IniRead(INI_PATH, section, "url", "")
             src := url != "" ? url : section
             status := ver != "" ? "Installed" : "Not installed"
@@ -200,16 +210,42 @@ class LauncherApp {
     static AddDialog() {
         dlg := Gui("-MinimizeBox", "Add extension")
         dlg.MarginX := 14
-        dlg.AddText("w460", "Chrome Web Store link / 32-char ID, or direct .zip/.crx URL:")
-        urlEdit := dlg.AddEdit("w460", "")
-        dlg.AddText("w460", "Display name (optional):")
-        nameEdit := dlg.AddEdit("w300", "")
-        ok := dlg.AddButton("x14 w100 Default", "Add")
-        cancel := dlg.AddButton("x+8 w100", "Cancel")
+        dlg.AddText("w480", "Chrome Web Store link / 32-char ID, or direct .zip/.crx URL:")
+        urlEdit := dlg.AddEdit("w366 h25", "")
+        bDetect := dlg.AddButton("x+6 yp w108 h25", "Detect name")
+        bDetect.OnEvent("Click", (*) => detectName())
+        dlg.AddText("x14 y+10 w480", "Display name (leave blank to resolve automatically):")
+        nameEdit := dlg.AddEdit("w480", "")
+        info := dlg.AddText("w480 c606060", "Name is fetched from the Chrome Web Store page, or from the package manifest.")
+        installNowCb := dlg.AddCheckBox("x14 y+8 w460 Checked", "Download and install immediately (uses manifest name)")
+        ok := dlg.AddButton("x14 y+12 w100 h30 Default", "Add")
+        cancel := dlg.AddButton("x+8 w100 h30", "Cancel")
         ok.OnEvent("Click", (*) => submit())
         cancel.OnEvent("Click", (*) => dlg.Destroy())
         dlg.Show()
         return dlg
+
+        detectName() {
+            raw := Trim(urlEdit.Value)
+            if raw = "" {
+                info.Value := "Paste a Chrome Web Store link, ID or package URL first."
+                return
+            }
+            info.Value := "Reading extension manifest..."
+            BusyCursor(true)
+            found := ""
+            try {
+                found := ResolveInputName(raw)
+            } finally {
+                BusyCursor(false)
+            }
+            if found != "" {
+                nameEdit.Value := found
+                info.Value := "Resolved name. Click Add to save."
+            } else {
+                info.Value := "Could not read the name; you can type one manually."
+            }
+        }
 
         submit() {
             raw := Trim(urlEdit.Value)
@@ -218,50 +254,249 @@ class LauncherApp {
                 MsgBox("Enter an extension URL or ID.", "Add extension", "Icon!")
                 return
             }
-            if LauncherApp.AddFromInput(raw, label) {
-                dlg.Destroy()
+            info.Value := "Saving and installing..."
+            BusyCursor(true)
+            errMsg := ""
+            section := ""
+            try {
+                section := LauncherApp.AddFromInput(raw, label, !installNowCb.Value)
+                if section = "" {
+                    errMsg := "Not a valid Chrome Web Store ID/URL (or invalid folder name)."
+                } else if installNowCb.Value {
+                    LauncherApp.InstallOneSection(section)
+                    foundName := ReadManifestName(EXT_DIR "\" EntryFolder(section, INI_PATH) "\manifest.json")
+                    if foundName != ""
+                        IniWrite(foundName, INI_PATH, section, "name")
+                }
+            } catch as err {
+                errMsg := err.Message
+            } finally {
+                LauncherApp.RefreshList()
+                BusyCursor(false)
+            }
+            if errMsg != "" {
+                info.Value := "Failed: " errMsg
             } else {
-                MsgBox("Not a valid Chrome Web Store ID/URL (or invalid folder name).", "Add extension", "Icon!")
+                dlg.Destroy()
             }
         }
     }
 
-    static AddFromInput(raw, label) {
+    static AddFromInput(raw, label, resolveNetwork := true) {
+        raw := Trim(raw)
+        label := Trim(label)
         storeId := ExtractStoreId(raw)
         if storeId != "" {
             section := storeId
-            IniWrite(label != "" ? label : "Extension " storeId, INI_PATH, section, "name")
+            if label = "" {
+                existing := IniRead(INI_PATH, section, "name", "")
+                if !IsGenericExtName(existing, section) {
+                    label := existing
+                } else {
+                    folder := EntryFolder(section, INI_PATH)
+                    label := ReadManifestName(EXT_DIR "\" folder "\manifest.json")
+                    if label = "" && resolveNetwork
+                        label := ResolveStoreName(storeId)
+                    if label = ""
+                        label := section
+                }
+            }
+            IniWrite(label, INI_PATH, section, "name")
             IniWrite("1", INI_PATH, section, "enabled")
             IniWrite("", INI_PATH, section, "url")
         } else if InStr(raw, "://") {
+            if label = "" && resolveNetwork
+                label := ResolvePackageName(raw)
             slug := SanitizeFolder(label != "" ? label : ExtractSlugFromUrl(raw))
-            if slug = ""
+            if slug = "" || InStr(slug, "..")
                 return false
+            if label = ""
+                label := slug
             section := slug
-            IniWrite(label != "" ? label : slug, INI_PATH, section, "name")
+            IniWrite(label, INI_PATH, section, "name")
             IniWrite("1", INI_PATH, section, "enabled")
             IniWrite(raw, INI_PATH, section, "url")
             IniWrite(slug, INI_PATH, section, "folder")
         } else {
-            return false
+            return ""
         }
         this.RefreshList()
-        return true
+        return section
     }
 
-    static RemoveSelected() {
+    static InstallOneSection(section) {
+        CloseProcessesByPath(A_ScriptDir "\YouTube.exe")
+        entry := ReadEntry(INI_PATH, section)
+        InstallEntry(entry, EXT_DIR)
+    }
+
+    static UninstallSelected() {
         rows := this.SelectedRows()
         if rows.Length = 0 {
-            MsgBox("Select a row to remove it from the list. Folders in extensions\ are kept.", "ytpake Updater", "Iconi")
+            MsgBox("Select one or more extensions to uninstall.", "Uninstall extensions", "Iconi")
             return
         }
-        ; SelectedRows() is ascending; delete from highest index down.
-        i := rows.Length
-        while i >= 1 {
-            IniDelete(INI_PATH, this.Rows[rows[i]])
-            i -= 1
+        targets := []
+        for r in rows {
+            section := this.Rows[r]
+            targets.Push({
+                section: section,
+                name: IniRead(INI_PATH, section, "name", section),
+                folder: EntryFolder(section, INI_PATH)
+            })
         }
+        msg := "Uninstall " targets.Length " selected extension(s)?`n`nThis deletes their folders from extensions\ and removes them from the launcher list."
+        if MsgBox(msg, "Uninstall extensions", "YesNo Icon?") != "Yes"
+            return
+        result := UninstallSections(targets)
         this.RefreshList()
+        this.SetStatus("Uninstalled " result.removed " extension(s). Deleted " result.deletedFolders " folder(s).")
+        if result.failedDirs.Length > 0 {
+            MsgBox("Entries were removed from the list, but some folders could not be fully deleted (check permissions or files in use):`n`n" . Join(result.failedDirs, "`n"), "Uninstall extensions", "Icon!")
+        }
+    }
+}
+
+UninstallSections(targets) {
+    ; Stop running instances of this folder's app so extension files are unlocked.
+    CloseProcessesByPath(A_ScriptDir "\YouTube.exe")
+
+    removed := 0
+    deletedFolders := 0
+    failedDirs := []
+    for t in targets {
+        IniDelete(INI_PATH, t.section)
+        removed += 1
+
+        folderName := t.folder != "" ? t.folder : t.section
+        folderName := SanitizeFolder(folderName)
+        if folderName = "" || InStr(folderName, "..")
+            continue
+        dirPath := EXT_DIR "\" folderName
+        if !DirExist(dirPath)
+            continue
+        try {
+            DirDelete(dirPath, true)
+        }
+        if DirExist(dirPath) {
+            Sleep 400
+            try DirDelete(dirPath, true)
+        }
+        if DirExist(dirPath)
+            failedDirs.Push(dirPath)
+        else
+            deletedFolders += 1
+    }
+    return { removed: removed, deletedFolders: deletedFolders, failedDirs: failedDirs }
+}
+
+IsGenericExtName(name, section) {
+    return name = "" || name = section || RegExMatch(name, "i)^Extension [a-p]{32}$")
+}
+
+CleanSingleLine(text) {
+    return Trim(RegExReplace(text, "\s+", " "))
+}
+
+ReadManifestName(manifestPath) {
+    if !FileExist(manifestPath)
+        return ""
+    try {
+        dir := RegExReplace(manifestPath, "[\\/][^\\/]+$", "")
+        text := FileRead(manifestPath, "UTF-8")
+        raw := ""
+        if RegExMatch(text, '"name"\s*:\s*"([^"]+)"', &m)
+            raw := m[1]
+        else if RegExMatch(text, '"short_name"\s*:\s*"([^"]+)"', &m)
+            raw := m[1]
+
+        if RegExMatch(raw, "^__MSG_([A-Za-z0-9_@]+)__$", &mk) {
+            key := mk[1]
+            resolved := LookupLocaleMessage(dir, text, key)
+            if resolved != ""
+                raw := resolved
+        }
+        raw := StrReplace(raw, '\"', '"')
+        raw := StrReplace(raw, "\\", "\")
+        return CleanSingleLine(raw)
+    } catch {
+        return ""
+    }
+}
+
+LookupLocaleMessage(extDir, manifestText, key) {
+    locales := []
+    if RegExMatch(manifestText, '"default_locale"\s*:\s*"([^"]+)"', &m)
+        locales.Push(m[1])
+    if !InArray(locales, "en")
+        locales.Push("en")
+    loop files extDir "\_locales\*", "D" {
+        loc := A_LoopFileName
+        if !InArray(locales, loc)
+            locales.Push(loc)
+        break
+    }
+
+    keyEsc := RegExReplace(key, '([\\.+*?()|^\[\]{}])', "\$1")
+    pattern := '"' keyEsc '"\s*:\s*\{[^{}]{0,600}?"message"\s*:\s*"([^"]+)"'
+    for loc in locales {
+        msgFile := extDir "\_locales\" loc "\messages.json"
+        if !FileExist(msgFile)
+            continue
+        try {
+            content := FileRead(msgFile, "UTF-8")
+            if RegExMatch(content, pattern, &m)
+                return StrReplace(m[1], '\"', '"')
+        } catch {
+            continue
+        }
+    }
+    return ""
+}
+
+InArray(arr, value) {
+    for item in arr
+        if item = value
+            return true
+    return false
+}
+
+ResolveStoreName(storeId) {
+    ; Read the name from the package manifest (page HTML is client-rendered).
+    return ResolvePackageName(BuildStoreCrxUrl(storeId))
+}
+
+ResolveInputName(raw) {
+    raw := Trim(raw)
+    storeId := ExtractStoreId(raw)
+    if storeId != ""
+        return ResolveStoreName(storeId)
+    if InStr(raw, "://")
+        return ResolvePackageName(raw)
+    return ""
+}
+
+ResolvePackageName(pkgUrl) {
+    tmp := A_Temp "\ytpake-name-" ScriptPid() "-" Random(10000, 99999)
+    DirCreate(tmp)
+    try {
+        pkgFile := tmp "\pkg.bin"
+        DownloadToFile(pkgUrl, pkgFile)
+        zipFile := tmp "\pkg.zip"
+        if IsCrxFile(pkgFile)
+            StripCrxToZip(pkgFile, zipFile)
+        else
+            FileCopy(pkgFile, zipFile, 1)
+        unpacked := tmp "\unpacked"
+        ExtractZip(zipFile, unpacked)
+        root := FindExtensionRoot(unpacked)
+        return ReadManifestName(root "\manifest.json")
+    } catch {
+        return ""
+    } finally {
+        if DirExist(tmp) {
+            try DirDelete(tmp, true)
+        }
     }
 }
 
@@ -296,13 +531,28 @@ EnsureDefaultConfig() {
     IniWrite("1", INI_PATH, "settings", "profile")
     AddDefaultSection("ddkjiahejlhfcafbddmgiahcphecmpfh", "uBlock Origin Lite", 1)
     AddDefaultSection("mnjggcdmjocbbbhaepdhchncahnbgone", "SponsorBlock", 1)
-    AddDefaultSection("geabhigceadfljbdbedfnpmhpgcihpnh", "Return YouTube Dislike", 0)
+    AddDefaultSection("gebbhagfogifgggkldgodflihgfeippi", "Return YouTube Dislike", 0)
     AddDefaultSection("ponfpcnoihfmfllpaingbgckeeldkhle", "Enhancer for YouTube", 0)
 }
 
 AddDefaultSection(id, name, enabled) {
     IniWrite(name, INI_PATH, id, "name")
     IniWrite(enabled ? "1" : "0", INI_PATH, id, "enabled")
+}
+
+MigrateLegacyDefaultIds() {
+    oldId := "geabhigceadfljbdbedfnpmhpgcihpnh"
+    newId := "gebbhagfogifgggkldgodflihgfeippi"
+    if IniRead(INI_PATH, oldId, "name", "") = ""
+        return
+    enabled := IniRead(INI_PATH, oldId, "enabled", "0")
+    customUrl := IniRead(INI_PATH, oldId, "url", "")
+    IniDelete(INI_PATH, oldId)
+    if IniRead(INI_PATH, newId, "name", "") = "" {
+        IniWrite("Return YouTube Dislike", INI_PATH, newId, "name")
+        IniWrite(enabled, INI_PATH, newId, "enabled")
+        IniWrite(customUrl, INI_PATH, newId, "url")
+    }
 }
 
 ExtractStoreId(raw) {
@@ -353,44 +603,30 @@ IsCrxFile(path) {
 }
 
 DownloadToFile(url, destPath) {
-    ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-    lastErr := ""
-    try {
-        whr := ComObject("WinHttp.WinHttpRequest.5.1")
-        whr.Open("GET", url, true)
-        whr.SetTimeouts(15000, 15000, 30000, 60000)
-        whr.SetRequestHeader("User-Agent", ua)
-        whr.Send()
-        started := A_TickCount
-        while (whr.ReadyState != 4) {
-            if (A_TickCount - started > 90000)
-                throw Error("download timed out")
-            Sleep 100
-        }
-        if whr.Status != 200
-            throw Error("HTTP status " whr.Status)
-        stream := ComObject("ADODB.Stream")
-        stream.Type := 1
-        stream.Open()
-        stream.Write(whr.ResponseBody)
-        stream.SaveToFile(destPath, 2)
-        stream.Close()
-        if FileGetSize(destPath) > 1024
-            return true
-        lastErr := "downloaded file too small"
-    } catch as err {
-        lastErr := err.Message
-    }
-
-    ; Fallback to bundled curl.exe (also handles system proxy settings).
+    ; Bundled Windows curl.exe via WScript.Exec (keeps GUI message pump responsive).
     curlExe := A_WinDir "\System32\curl.exe"
-    if FileExist(curlExe) {
-        rc := RunHidden('"' curlExe '" -fL --retry 2 --connect-timeout 15 --max-time 180 -A "' ua '" -o "' destPath '" "' url '"')
-        if rc = 0 && FileExist(destPath) && FileGetSize(destPath) > 1024
-            return true
-        lastErr .= "; curl exit " rc
+    if !FileExist(curlExe)
+        throw Error("Bundled curl.exe not found at " curlExe)
+    ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    maxSec := 180
+    cmd := '"' curlExe '" -fL -sS --retry 2 --connect-timeout 15 --max-time ' maxSec ' -A "' ua '" -o "' destPath '" "' url '"'
+    shell := ComObject("WScript.Shell")
+    ex := shell.Exec(cmd)
+    started := A_TickCount
+    while (ex.Status = 0) { ; 0 = WshRunning
+        if (A_TickCount - started > (maxSec + 30) * 1000) {
+            try ex.Terminate()
+            throw Error("Download timed out")
+        }
+        Sleep 100
     }
-    throw Error("Download failed: " lastErr)
+    errText := ""
+    try errText := Trim(ex.StdErr.ReadAll())
+    if ex.ExitCode != 0
+        throw Error("Download failed (exit " ex.ExitCode ")" (errText != "" ? ": " errText : ""))
+    if !FileExist(destPath) || FileGetSize(destPath) < 1024
+        throw Error("Downloaded file missing or too small")
+    return true
 }
 
 RunHidden(cmdLine) {
@@ -576,6 +812,7 @@ OpenExtensionsFolder() {
 
 RunCliUpdate(alsoLaunch) {
     EnsureDefaultConfig()
+    MigrateLegacyDefaultIds()
     ini := INI_PATH
     entries := []
     for section in ReadSections(ini) {
@@ -653,6 +890,12 @@ RunSelfTest(resultPath) {
 
 ScriptPid() {
     return DllCall("GetCurrentProcessId", "UInt")
+}
+
+BusyCursor(busy) {
+    id := busy ? 32514 : 32512 ; IDC_WAIT or IDC_ARROW
+    h := DllCall("LoadCursor", "Ptr", 0, "Ptr", id, "Ptr")
+    DllCall("SetCursor", "Ptr", h, "Ptr")
 }
 
 Join(arr, sep) {

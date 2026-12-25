@@ -37,7 +37,7 @@
 
 ## Extension Updater Launcher (`launcher.ahk`)
 
-Requires **AutoHotkey v2** and places `launcher.ahk` next to `YouTube.exe`. It uses built-in `7z.exe` when installed, falling back to Windows PowerShell `Expand-Archive`, and falls back from WinHttp to the bundled `curl.exe` for downloads.
+Requires **AutoHotkey v2.0+** (tested on v2.0.34) and places `launcher.ahk` next to `YouTube.exe`. It downloads via Windows' bundled `curl.exe`, and unpacks with `7z.exe` when installed, falling back to Windows PowerShell `Expand-Archive`.
 
 ```text
 YouTube/
@@ -55,6 +55,8 @@ YouTube/
   - Lists configured extensions with installed version and update status.
   - `Update Checked & Launch`, `Update Checked`, `Update Selected` close running `YouTube.exe` processes from this folder (graceful `WM_CLOSE` with 8s timeout before force-close), download fresh packages, verify `manifest.json`, and swap folders with automatic rollback to the previous copy on failure.
   - `Add...` accepts a Chrome Web Store URL, a 32-character store ID (`a-p`), or a direct `.zip`/`.crx` URL. ZIP archives with a single wrapper folder (common in GitHub releases) are flattened automatically.
+  - **Automatic name resolution:** `Detect name` (or leaving Display name blank on `Add`) resolves the real extension name by reading the package `manifest.json` (including `__MSG_...__` names resolved through `_locales/` and `default_locale`). By default, `Add` also downloads and installs immediately so the name and version appear right away. Generic placeholder names (`Extension <id>`) for already-installed extensions are upgraded from `manifest.json` automatically on list refresh.
+  - **`Uninstall`:** with confirmation, closes running `YouTube.exe` instances from this folder, deletes the selected extensions' folders under `.\extensions` and removes them from `launcher-config.ini`. When `YouTube.exe` next starts, its profile sync removes those extension IDs from the WebView2 profile (`RemoveBrowserExtension`). Folder names are sanitized against path traversal.
   - Profile selector (`1–99`) controls which profile `Launch` starts.
 - **Command-line switches** (no GUI shown):
   - `launcher.ahk /auto` — update all enabled (`enabled=1`) extensions, launch `YouTube.exe`, and exit the launcher. Recommended for a desktop shortcut.
